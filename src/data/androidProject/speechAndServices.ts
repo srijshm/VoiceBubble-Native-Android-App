@@ -511,7 +511,7 @@ class IndianSpeechEngine(
 
         val alreadyPunctuated = trimmed.last() in setOf('.', '?', '!', '।', ',', ';', ':')
         val capitalized = if (localeCode == "en-IN" && trimmed.first().isLowerCase()) {
-            trimmed.replaceFirstChar { it.titlecase(Locale("en", "IN")) }
+            trimmed.replaceFirstChar { it.titlecase(Locale.forLanguageTag("en-IN")) }
         } else {
             trimmed
         }

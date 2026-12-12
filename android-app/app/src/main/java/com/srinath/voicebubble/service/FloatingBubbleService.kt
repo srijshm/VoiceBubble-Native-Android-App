@@ -1,0 +1,347 @@
+package com.srinath.voicebubble.service
+
+import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.srinath.voicebubble.MainActivity
+import com.srinath.voicebubble.R
+import com.srinath.voicebubble.VoiceBubbleApp
+import com.srinath.voicebubble.data.BubbleSettings
+import com.srinath.voicebubble.speech.IndianSpeechEngine
+import com.srinath.voicebubble.util.PermissionHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+class FloatingBubbleService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var speechEngine: IndianSpeechEngine
+    private var bubbleView: BubbleView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var currentSettings = BubbleSettings()
+    private var listening = false
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val app = application as VoiceBubbleApp
+
+        speechEngine = IndianSpeechEngine(
+            context = this,
+            onListeningChanged = { active ->
+                listening = active
+                _isListeningFlow.value = active
+                bubbleView?.setListening(active)
+            },
+            onResult = { result ->
+                VoiceAccessibilityService.insertTextAtCursor(this, result.text)
+                serviceScope.launch(Dispatchers.IO) {
+                    app.dictationRepository.recordDictation(
+                        text = result.text,
+                        languageCode = result.languageCode,
+                        languageName = result.languageName,
+                        speakingDurationMs = result.speakingDurationMs
+                    )
+                }
+            },
+            onFriendlyError = { message ->
+                mainHandler.post {
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+
+        // Observe settings live so opacity & size sliders update the bubble immediately
+        serviceScope.launch {
+            app.settingsRepository.settingsFlow.collect { settings ->
+                val sizeChanged = settings.bubbleSizeDp != currentSettings.bubbleSizeDp
+                currentSettings = settings
+                bubbleView?.setBubbleOpacity(settings.bubbleOpacity)
+                if (sizeChanged) {
+                    updateBubbleSize(settings.bubbleSizeDp)
+                }
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!PermissionHelper.hasOverlayPermission(this) || !PermissionHelper.hasMicrophonePermission(this)) {
+            Toast.makeText(
+                this,
+                "Please grant Overlay and Microphone permissions in VoiceBubble first.",
+                Toast.LENGTH_SHORT
+            ).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        startForegroundSafely()
+        ensureBubbleAttached()
+        _isRunningFlow.value = true
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        _isRunningFlow.value = false
+        _isListeningFlow.value = false
+        speechEngine.destroy()
+        bubbleView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        bubbleView = null
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startForegroundSafely() {
+        createNotificationChannel()
+        val notification = buildNotification()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "VoiceBubble Floating Mic",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Keeps the floating VoiceBubble mic ready above your apps."
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, FloatingBubbleService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle("VoiceBubble is ready")
+            .setContentText("Tap the floating bubble anywhere to dictate.")
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Hide Bubble", stopIntent)
+            .build()
+    }
+
+    private fun ensureBubbleAttached() {
+        if (bubbleView != null) return
+
+        val screenWidth = resources.displayMetrics.widthPixels
+        val outerSizePx = bubbleOuterPx(currentSettings.bubbleSizeDp)
+        val initialX = if (currentSettings.bubbleSnapRight) screenWidth - outerSizePx else 0
+
+        val params = WindowManager.LayoutParams(
+            outerSizePx,
+            outerSizePx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = initialX
+            y = currentSettings.bubbleYPositionPx.coerceIn(dp(60), resources.displayMetrics.heightPixels - outerSizePx - dp(60))
+        }
+
+        val view = BubbleView(this).apply {
+            setBubbleOpacity(currentSettings.bubbleOpacity)
+            contentDescription = "VoiceBubble microphone"
+            setOnTouchListener(createDragAndTapListener(params))
+        }
+
+        layoutParams = params
+        bubbleView = view
+        windowManager.addView(view, params)
+    }
+
+    private fun updateBubbleSize(sizeDp: Int) {
+        val view = bubbleView ?: return
+        val params = layoutParams ?: return
+        val outerSizePx = bubbleOuterPx(sizeDp)
+        params.width = outerSizePx
+        params.height = outerSizePx
+        if (currentSettings.bubbleSnapRight) {
+            params.x = resources.displayMetrics.widthPixels - outerSizePx
+        }
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun createDragAndTapListener(params: WindowManager.LayoutParams): View.OnTouchListener {
+        return object : View.OnTouchListener {
+            private var startX = 0
+            private var startY = 0
+            private var touchStartRawX = 0f
+            private var touchStartRawY = 0f
+            private var isDragging = false
+            private var downTime = 0L
+
+            override fun onTouch(v: View, event: MotionEvent): Boolean {
+                val screenWidth = resources.displayMetrics.widthPixels
+                val screenHeight = resources.displayMetrics.heightPixels
+                val dragThreshold = dp(10)
+
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = params.x
+                        startY = params.y
+                        touchStartRawX = event.rawX
+                        touchStartRawY = event.rawY
+                        isDragging = false
+                        downTime = System.currentTimeMillis()
+                        return true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - touchStartRawX).toInt()
+                        val dy = (event.rawY - touchStartRawY).toInt()
+                        if (abs(dx) > dragThreshold || abs(dy) > dragThreshold) {
+                            isDragging = true
+                        }
+                        if (isDragging) {
+                            params.x = (startX + dx).coerceIn(0, screenWidth - params.width)
+                            params.y = (startY + dy).coerceIn(dp(36), screenHeight - params.height - dp(36))
+                            runCatching { windowManager.updateViewLayout(v, params) }
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val elapsed = System.currentTimeMillis() - downTime
+                        if (!isDragging && elapsed < 350L) {
+                            onBubbleTapped()
+                        } else {
+                            snapToNearestEdge(v, params)
+                        }
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    private fun onBubbleTapped() {
+        if (listening) {
+            speechEngine.stopListening()
+        } else {
+            speechEngine.startListening(
+                pauseLengthMs = currentSettings.autoStopPauseMs,
+                preferOnDevice = currentSettings.preferOnDevice
+            )
+        }
+    }
+
+    private fun snapToNearestEdge(view: View, params: WindowManager.LayoutParams) {
+        val screenWidth = resources.displayMetrics.widthPixels
+        val center = params.x + params.width / 2
+        val snapRight = center >= screenWidth / 2
+        val targetX = if (snapRight) screenWidth - params.width else 0
+        val startX = params.x
+
+        ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                params.x = anim.animatedValue as Int
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+            start()
+        }
+
+        val app = application as VoiceBubbleApp
+        serviceScope.launch(Dispatchers.IO) {
+            app.settingsRepository.saveBubblePosition(params.y, snapRight)
+        }
+    }
+
+    private fun bubbleOuterPx(sizeDp: Int): Int {
+        // Extra 36% breathing room around the circle so the gentle pulse ring never clips
+        return dp((sizeDp * 1.38f).toInt())
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val CHANNEL_ID = "voicebubble_overlay_channel"
+        private const val NOTIFICATION_ID = 1042
+        private const val ACTION_STOP = "com.srinath.voicebubble.action.STOP_BUBBLE"
+
+        private val _isRunningFlow = MutableStateFlow(false)
+        val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
+
+        private val _isListeningFlow = MutableStateFlow(false)
+        val isListeningFlow: StateFlow<Boolean> = _isListeningFlow.asStateFlow()
+
+        fun start(context: Context) {
+            val intent = Intent(context, FloatingBubbleService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, FloatingBubbleService::class.java).setAction(ACTION_STOP)
+            context.startService(intent)
+        }
+    }
+}

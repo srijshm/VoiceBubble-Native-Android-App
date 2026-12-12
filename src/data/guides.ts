@@ -13,9 +13,20 @@ export interface AndroidFixItem {
 
 export const BUILD_APK_STEPS: BuildStep[] = [
   {
+    number: '00',
+    title: 'Easiest Option: Download VoiceBubble.apk directly from GitHub (No Android Studio needed)',
+    summary: 'Vercel only hosts websites and cannot install an Android APK — GitHub Actions builds your real APK automatically for free.',
+    details: [
+      'Push/sync this project from AI Studio to your GitHub repo (github.com/srijshm/VoiceBubble-Native-Android-App).',
+      'Open github.com/srijshm/VoiceBubble-Native-Android-App/actions on your phone or computer and tap the latest "Build VoiceBubble Android APK" run.',
+      'Wait ~3 minutes for the green checkmark, scroll down to Artifacts, and tap "VoiceBubble-APK" to download the ZIP.',
+      'Unzip it on your Android phone, tap VoiceBubble.apk, allow "Install unknown apps" when prompted, and tap Install.',
+    ],
+  },
+  {
     number: '01',
-    title: 'Install Android Studio (100% free)',
-    summary: 'Google’s official tool that turns this code into an installable Android APK file.',
+    title: 'Alternative (Build on your own PC/Mac): Install Android Studio (100% free)',
+    summary: 'If you prefer building offline on your computer instead of GitHub Actions.',
     details: [
       'Go to developer.android.com/studio on your Windows PC or Mac and download Android Studio (free, no credit card or account required).',
       'Run the installer and keep all default choices ("Standard" setup). Let it finish downloading the Android SDK components (~10 minutes).',

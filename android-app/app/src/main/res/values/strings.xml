@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VoiceBubble</string>
+    <string name="accessibility_service_label">VoiceBubble Typing Helper</string>
+    <string name="accessibility_service_description">Allows VoiceBubble to insert your dictated text right at your cursor in WhatsApp, Gmail, Chrome, Docs, and other apps. VoiceBubble never reads passwords or sends anything off your phone.</string>
+</resources>

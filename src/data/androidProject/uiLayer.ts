@@ -1207,7 +1207,7 @@ fun SettingsScreen(
                     ) {
                         Text("Auto-stop pause", style = MaterialTheme.typography.bodyLarge, color = SlateInk)
                         Text(
-                            String.format("%.1f sec", pauseSeconds),
+                            String.format(java.util.Locale.US, "%.1f sec", pauseSeconds),
                             style = MaterialTheme.typography.bodyLarge,
                             color = IndigoPrimary
                         )
