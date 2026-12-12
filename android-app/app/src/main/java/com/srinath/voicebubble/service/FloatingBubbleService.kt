@@ -58,21 +58,29 @@ class FloatingBubbleService : Service() {
         val app = application as VoiceBubbleApp
 
         speechEngine = IndianSpeechEngine(
-            context = this,
+            context = applicationContext,
             onListeningChanged = { active ->
-                listening = active
-                _isListeningFlow.value = active
-                bubbleView?.setListening(active)
+                mainHandler.post {
+                    runCatching {
+                        listening = active
+                        _isListeningFlow.value = active
+                        bubbleView?.setListening(active)
+                    }
+                }
             },
             onResult = { result ->
-                VoiceAccessibilityService.insertTextAtCursor(this, result.text)
+                runCatching {
+                    VoiceAccessibilityService.insertTextAtCursor(applicationContext, result.text)
+                }
                 serviceScope.launch(Dispatchers.IO) {
-                    app.dictationRepository.recordDictation(
-                        text = result.text,
-                        languageCode = result.languageCode,
-                        languageName = result.languageName,
-                        speakingDurationMs = result.speakingDurationMs
-                    )
+                    runCatching {
+                        app.dictationRepository.recordDictation(
+                            text = result.text,
+                            languageCode = result.languageCode,
+                            languageName = result.languageName,
+                            speakingDurationMs = result.speakingDurationMs
+                        )
+                    }
                 }
             },
             onFriendlyError = { message ->
@@ -111,10 +119,24 @@ class FloatingBubbleService : Service() {
             return START_NOT_STICKY
         }
 
-        startForegroundSafely()
-        ensureBubbleAttached()
+        val foregroundStarted = startForegroundSafely()
+        if (!foregroundStarted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        runCatching { ensureBubbleAttached() }.onFailure {
+            Toast.makeText(
+                applicationContext,
+                "Couldn't display bubble. Please re-enable Display over apps.",
+                Toast.LENGTH_SHORT
+            ).show()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         _isRunningFlow.value = true
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -131,18 +153,30 @@ class FloatingBubbleService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundSafely() {
-        createNotificationChannel()
-        val notification = buildNotification()
+    private fun startForegroundSafely(): Boolean {
+        return runCatching {
+            createNotificationChannel()
+            val notification = buildNotification()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrElse {
+            mainHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Please open VoiceBubble and tap Show floating bubble again.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            false
         }
     }
 

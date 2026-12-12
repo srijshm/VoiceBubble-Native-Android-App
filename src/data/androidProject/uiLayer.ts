@@ -243,6 +243,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import com.srinath.voicebubble.CrashLogger
 import com.srinath.voicebubble.ui.theme.HairlineBorder
 import com.srinath.voicebubble.ui.theme.IndigoPrimary
 import com.srinath.voicebubble.ui.theme.IndigoSoft
@@ -265,7 +271,9 @@ fun HomeScreen(
     onRequestNotifications: () -> Unit,
     onRequestAccessibility: () -> Unit
 ) {
+    val context = LocalContext.current
     var testText by rememberSaveable { mutableStateOf("") }
+    var lastCrash by rememberSaveable { mutableStateOf(CrashLogger.getLastError(context)) }
 
     Column(
         modifier = Modifier
@@ -288,7 +296,7 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Speak naturally in English, Hindi, or Indian languages.",
+                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.2",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SlateMuted
                 )
@@ -307,6 +315,51 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("My stats", color = SlateInk)
+            }
+        }
+
+        // Only appears if an unexpected crash occurred previously, making remote troubleshooting instant
+        if (!lastCrash.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFFFFF4F4),
+                border = BorderStroke(1.dp, ListenRed.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Last error recorded",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = ListenRed
+                    )
+                    Text(
+                        text = lastCrash.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SlateInk
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("VoiceBubble Error", lastCrash.orEmpty()))
+                                Toast.makeText(context, "Error copied", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Copy error", color = IndigoPrimary)
+                        }
+                        TextButton(
+                            onClick = {
+                                CrashLogger.clear(context)
+                                lastCrash = null
+                            }
+                        ) {
+                            Text("Dismiss", color = SlateMuted)
+                        }
+                    }
+                }
             }
         }
 

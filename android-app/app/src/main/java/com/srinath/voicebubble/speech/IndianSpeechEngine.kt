@@ -226,117 +226,134 @@ class IndianSpeechEngine(
     ): RecognitionListener {
         return object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                resetSilenceTimer(currentPauseMs + 2500L)
+                runCatching { resetSilenceTimer(currentPauseMs + 2500L) }
             }
 
             override fun onBeginningOfSpeech() {
-                sessionStartMs = System.currentTimeMillis()
-                resetSilenceTimer(currentPauseMs + 4000L)
+                runCatching {
+                    sessionStartMs = System.currentTimeMillis()
+                    resetSilenceTimer(currentPauseMs + 4000L)
+                }
             }
 
             override fun onRmsChanged(rmsdB: Float) {
-                if (rmsdB > 2.5f) {
-                    resetSilenceTimer(currentPauseMs)
+                runCatching {
+                    if (rmsdB > 2.5f) {
+                        resetSilenceTimer(currentPauseMs)
+                    }
                 }
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
-                cancelSilenceTimer()
+                runCatching { cancelSilenceTimer() }
             }
 
             override fun onLanguageDetection(results: Bundle) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val lang = results.getString(SpeechRecognizer.DETECTED_LANGUAGE)
-                    if (!lang.isNullOrBlank()) {
-                        detectedLocale = lang
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val lang = results.getString(SpeechRecognizer.DETECTED_LANGUAGE)
+                        if (!lang.isNullOrBlank()) {
+                            detectedLocale = lang
+                        }
                     }
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val latest = partials?.firstOrNull()?.trim().orEmpty()
-                if (latest.isNotEmpty()) {
-                    lastPartialText = latest
-                    resetSilenceTimer(currentPauseMs)
+                runCatching {
+                    val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val latest = partials?.firstOrNull()?.trim().orEmpty()
+                    if (latest.isNotEmpty()) {
+                        lastPartialText = latest
+                        resetSilenceTimer(currentPauseMs)
+                    }
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                cancelSilenceTimer()
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-                val topText = matches?.firstOrNull()?.trim().orEmpty()
-                val topConfidence = confidences?.firstOrNull() ?: 1.0f
+                runCatching {
+                    cancelSilenceTimer()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+                    val topText = matches?.firstOrNull()?.trim().orEmpty()
+                    val topConfidence = confidences?.firstOrNull() ?: 1.0f
 
-                // Older Android (< 13): if en-IN looked very uncertain and we haven't tried hi-IN yet, retry hi-IN
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                    primaryLocale == "en-IN" &&
-                    !retriedHindiFallback &&
-                    (topText.isEmpty() || (topConfidence in 0.01f..0.42f))
-                ) {
-                    retriedHindiFallback = true
-                    detectedLocale = "hi-IN"
-                    startInternal(primaryLocale = "hi-IN", forceOffline = usedOnDevice)
-                    return
-                }
+                    // Older Android (< 13): if en-IN looked very uncertain and we haven't tried hi-IN yet, retry hi-IN
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+                        primaryLocale == "en-IN" &&
+                        !retriedHindiFallback &&
+                        (topText.isEmpty() || (topConfidence in 0.01f..0.42f))
+                    ) {
+                        retriedHindiFallback = true
+                        detectedLocale = "hi-IN"
+                        startInternal(primaryLocale = "hi-IN", forceOffline = usedOnDevice)
+                        return@runCatching
+                    }
 
-                val finalText = topText.ifEmpty { lastPartialText.trim() }
-                cleanupRecognizer()
+                    val finalText = topText.ifEmpty { lastPartialText.trim() }
+                    cleanupRecognizer()
 
-                if (finalText.isEmpty()) {
-                    onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
-                } else {
-                    emitFormattedResult(finalText)
+                    if (finalText.isEmpty()) {
+                        onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
+                    } else {
+                        emitFormattedResult(finalText)
+                    }
+                }.onFailure {
+                    cleanupRecognizer()
+                    onFriendlyError("Couldn't process that recording. Please tap again.")
                 }
             }
 
             override fun onError(error: Int) {
-                cancelSilenceTimer()
+                runCatching {
+                    cancelSilenceTimer()
 
-                // If on-device failed (e.g. offline language pack not downloaded) and internet is available, retry seamlessly online
-                if (usedOnDevice &&
-                    hasInternet() &&
-                    (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        error == SpeechRecognizer.ERROR_NETWORK ||
-                        error == SpeechRecognizer.ERROR_CLIENT)
-                ) {
-                    startInternal(primaryLocale = primaryLocale, forceOffline = false)
-                    return
-                }
+                    // If offline/on-device failed and internet is available, retry seamlessly online
+                    if (usedOnDevice &&
+                        hasInternet() &&
+                        error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
+                        error != SpeechRecognizer.ERROR_AUDIO &&
+                        error != SpeechRecognizer.ERROR_NO_MATCH &&
+                        error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    ) {
+                        startInternal(primaryLocale = primaryLocale, forceOffline = false)
+                        return@runCatching
+                    }
 
-                // If we already captured partial words before timeout, deliver them instead of throwing away
-                val partialFallback = lastPartialText.trim()
-                if (partialFallback.isNotEmpty() &&
-                    (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
-                ) {
+                    // If we already captured partial words before timeout, deliver them instead of throwing away
+                    val partialFallback = lastPartialText.trim()
+                    if (partialFallback.isNotEmpty() &&
+                        (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
+                    ) {
+                        cleanupRecognizer()
+                        emitFormattedResult(partialFallback)
+                        return@runCatching
+                    }
+
                     cleanupRecognizer()
-                    emitFormattedResult(partialFallback)
-                    return
-                }
 
-                cleanupRecognizer()
-
-                val friendlyMessage = when (error) {
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                        "Microphone permission is off. Please enable it in VoiceBubble."
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                        "No internet right now. Download Hindi & Indian English offline packs in Google Settings for offline use."
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                        "Voice recognizer is busy for a moment. Please tap again."
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                        "No speech heard. Tap the bubble when you're ready."
-                    SpeechRecognizer.ERROR_AUDIO ->
-                        "Couldn't access the microphone. Another app may be using it."
-                    else ->
-                        "Voice recognition paused. Please tap the bubble to try again."
+                    val friendlyMessage = when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                            "Microphone permission is off. Please enable it in VoiceBubble."
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                            "No internet right now. Download Hindi & Indian English offline packs in Google Settings for offline use."
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                            "Voice recognizer is busy for a moment. Please tap again."
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                            "No speech heard. Tap the bubble when you're ready."
+                        SpeechRecognizer.ERROR_AUDIO ->
+                            "Couldn't access the microphone. Another app may be using it."
+                        else ->
+                            "Voice recognition paused (code $error). Please tap the bubble to try again."
+                    }
+                    onFriendlyError(friendlyMessage)
+                }.onFailure {
+                    cleanupRecognizer()
                 }
-                onFriendlyError(friendlyMessage)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
