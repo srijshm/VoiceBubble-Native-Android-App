@@ -1,7 +1,9 @@
 package com.srinath.voicebubble.speech
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -9,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import java.util.Locale
@@ -20,12 +23,28 @@ data class SpeechResult(
     val speakingDurationMs: Long
 )
 
+private enum class EngineBackend {
+    DEFAULT_RECOGNIZER,
+    EXPLICIT_COMPONENT,
+    ON_DEVICE_RECOGNIZER
+}
+
+private data class EngineAttempt(
+    val backend: EngineBackend,
+    val component: ComponentName? = null,
+    val enableAutoLangDetect: Boolean = false,
+    val enableFormatting: Boolean = false,
+    val preferOfflineExtra: Boolean = false
+)
+
 /**
  * 100% free speech-to-text engine built on Android's native SpeechRecognizer.
- * - Android 13+: Uses EXTRA_ENABLE_LANGUAGE_DETECTION across 10 Indian locales (-IN).
- * - Android 8-12: Starts in en-IN and retries hi-IN when the result looks weak or non-English.
- * - Prefers on-device recognition automatically when available or when offline.
- * - Automatically adds gentle punctuation and stops after the configured pause length.
+ * - Automatically self-heals from Android 13-15 code 11 (ERROR_SERVER_DISCONNECTED) by
+ *   trying full Android 13+ Indian multi-language detection first, then clean standard intent,
+ *   then explicit Google RecognitionService components discovered via PackageManager, then
+ *   on-device recognition. Remembers the first working configuration for instant future taps.
+ * - Supports Indian English, Hindi (Devanagari), Tamil, Telugu, Kannada, Malayalam, Marathi,
+ *   Bengali, Gujarati, and Punjabi with gentle punctuation and configurable pause-to-stop.
  */
 class IndianSpeechEngine(
     private val context: Context,
@@ -69,8 +88,12 @@ class IndianSpeechEngine(
     private var detectedLocale = "en-IN"
     private var lastPartialText = ""
     private var currentPauseMs = 2000L
-    private var currentPreferOffline = true
     private var retriedHindiFallback = false
+
+    private var attemptQueue: List<EngineAttempt> = emptyList()
+    private var attemptIndex = 0
+    private var lastWorkingAttempt: EngineAttempt? = null
+    private var sessionToken = 0
 
     private val silenceStopRunnable = Runnable {
         if (isListening) {
@@ -82,13 +105,24 @@ class IndianSpeechEngine(
         mainHandler.post {
             if (isListening) return@post
 
+            sessionToken++
             currentPauseMs = pauseLengthMs.coerceIn(1000L, 4500L)
-            currentPreferOffline = preferOnDevice
             retriedHindiFallback = false
             detectedLocale = "en-IN"
             lastPartialText = ""
 
-            startInternal(primaryLocale = "en-IN", forceOffline = !hasInternet() || preferOnDevice)
+            attemptQueue = buildAttemptQueue(preferOnDevice)
+            attemptIndex = 0
+
+            if (attemptQueue.isEmpty()) {
+                onFriendlyError("No speech service found. Please install 'Speech Recognition & Synthesis from Google' from Play Store.")
+                onListeningChanged(false)
+                return@post
+            }
+
+            isListening = true
+            onListeningChanged(true)
+            runAttempt(primaryLocale = "en-IN", index = 0, token = sessionToken)
         }
     }
 
@@ -97,15 +131,13 @@ class IndianSpeechEngine(
             cancelSilenceTimer()
             if (!isListening) return@post
             runCatching { recognizer?.stopListening() }
-            // Safety timeout in case the engine hangs after stopListening
+            val currentToken = sessionToken
             mainHandler.postDelayed({
-                if (isListening) {
+                if (isListening && currentToken == sessionToken) {
                     val fallback = lastPartialText.trim()
-                    cleanupRecognizer()
+                    cleanupRecognizer(notifyStopped = true)
                     if (fallback.isNotEmpty()) {
                         emitFormattedResult(fallback)
-                    } else {
-                        onListeningChanged(false)
                     }
                 }
             }, 1500L)
@@ -114,68 +146,201 @@ class IndianSpeechEngine(
 
     fun destroy() {
         mainHandler.post {
+            sessionToken++
             cancelSilenceTimer()
-            cleanupRecognizer()
+            cleanupRecognizer(notifyStopped = true)
         }
     }
 
-    private fun startInternal(primaryLocale: String, forceOffline: Boolean) {
-        try {
-            cleanupRecognizer()
+    private fun buildAttemptQueue(preferOnDevice: Boolean): List<EngineAttempt> {
+        val list = mutableListOf<EngineAttempt>()
+        val online = hasInternet()
+        val hasStandard = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        val hasOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+        val components = discoverRecognitionComponents()
 
-            val isOfflineNow = !hasInternet()
-            val canUseOnDeviceApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
-                    .getOrDefault(false)
+        // If a configuration already connected cleanly in this session, put it first
+        lastWorkingAttempt?.let { saved ->
+            if (online || saved.backend == EngineBackend.ON_DEVICE_RECOGNIZER) {
+                list.add(saved)
+            }
+        }
 
-            // Use dedicated on-device recognizer when offline; when online use standard recognizer
-            // (with EXTRA_PREFER_OFFLINE when enabled) for best Indian multi-language support on OEM phones.
-            val useOnDeviceApi = canUseOnDeviceApi && isOfflineNow
+        if (!online && hasOnDevice) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                list.add(
+                    EngineAttempt(
+                        backend = EngineBackend.ON_DEVICE_RECOGNIZER,
+                        enableAutoLangDetect = true,
+                        enableFormatting = true,
+                        preferOfflineExtra = true
+                    )
+                )
+            }
+            list.add(
+                EngineAttempt(
+                    backend = EngineBackend.ON_DEVICE_RECOGNIZER,
+                    enableAutoLangDetect = false,
+                    enableFormatting = false,
+                    preferOfflineExtra = true
+                )
+            )
+        }
 
-            val sr = when {
-                useOnDeviceApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                    runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }
-                        .getOrNull()
-                        ?: runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
-                }
-                SpeechRecognizer.isRecognitionAvailable(context) -> {
-                    runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
-                }
-                canUseOnDeviceApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                    runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }.getOrNull()
-                }
-                else -> null
+        if (hasStandard) {
+            // Tier 1: Android 13+ automatic multi-language detection
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                list.add(
+                    EngineAttempt(
+                        backend = EngineBackend.DEFAULT_RECOGNIZER,
+                        enableAutoLangDetect = true,
+                        enableFormatting = true,
+                        preferOfflineExtra = preferOnDevice
+                    )
+                )
+            }
+            // Tier 2: Clean standard intent (avoids Android 13-15 code 11 disconnect on many OEMs)
+            list.add(
+                EngineAttempt(
+                    backend = EngineBackend.DEFAULT_RECOGNIZER,
+                    enableAutoLangDetect = false,
+                    enableFormatting = false,
+                    preferOfflineExtra = false
+                )
+            )
+        }
+
+        // Tier 3: Explicitly bind to discovered Google/system RecognitionService components
+        for (component in components) {
+            list.add(
+                EngineAttempt(
+                    backend = EngineBackend.EXPLICIT_COMPONENT,
+                    component = component,
+                    enableAutoLangDetect = false,
+                    enableFormatting = false,
+                    preferOfflineExtra = false
+                )
+            )
+        }
+
+        // Tier 4: On-device recognizer clean fallback
+        if (hasOnDevice) {
+            list.add(
+                EngineAttempt(
+                    backend = EngineBackend.ON_DEVICE_RECOGNIZER,
+                    enableAutoLangDetect = false,
+                    enableFormatting = false,
+                    preferOfflineExtra = true
+                )
+            )
+        }
+
+        return list.distinct()
+    }
+
+    private fun discoverRecognitionComponents(): List<ComponentName> {
+        return runCatching {
+            val queryIntent = Intent(RecognitionService.SERVICE_INTERFACE)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentServices(
+                    queryIntent,
+                    PackageManager.ResolveInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentServices(queryIntent, 0)
             }
 
+            // Prioritize Google's official speech services first
+            resolved
+                .mapNotNull { info ->
+                    val si = info.serviceInfo ?: return@mapNotNull null
+                    ComponentName(si.packageName, si.name)
+                }
+                .sortedBy { comp ->
+                    when {
+                        comp.packageName == "com.google.android.tts" -> 0
+                        comp.packageName == "com.google.android.googlequicksearchbox" -> 1
+                        comp.packageName == "com.google.android.as" -> 2
+                        comp.packageName.startsWith("com.google.") -> 3
+                        else -> 4
+                    }
+                }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun runAttempt(primaryLocale: String, index: Int, token: Int) {
+        if (token != sessionToken) return
+        if (index >= attemptQueue.size) {
+            cleanupRecognizer(notifyStopped = true)
+            onFriendlyError("Speech service couldn't connect. Open Play Store and update 'Speech Recognition & Synthesis from Google'.")
+            return
+        }
+
+        attemptIndex = index
+        val attempt = attemptQueue[index]
+        cleanupRecognizer(notifyStopped = false)
+
+        try {
+            val sr = createRecognizerFor(attempt)
             if (sr == null) {
-                onFriendlyError("Speech recognition isn't available on this phone. Please enable Google Speech Services.")
-                onListeningChanged(false)
+                advanceToNextAttempt(primaryLocale, token)
                 return
             }
 
             recognizer = sr
-            sr.setRecognitionListener(createListener(primaryLocale, useOnDeviceApi || forceOffline))
-
-            val intent = buildRecognizerIntent(primaryLocale, preferOffline = forceOffline)
+            sr.setRecognitionListener(createListener(primaryLocale, attempt, token))
+            val intent = buildRecognizerIntent(primaryLocale, attempt)
             sessionStartMs = System.currentTimeMillis()
-            isListening = true
-            onListeningChanged(true)
-
             sr.startListening(intent)
         } catch (_: SecurityException) {
-            cleanupRecognizer()
+            cleanupRecognizer(notifyStopped = true)
             onFriendlyError("Microphone permission is needed. Open VoiceBubble to turn it on.")
         } catch (_: Throwable) {
-            if (forceOffline && hasInternet()) {
-                startInternal(primaryLocale, forceOffline = false)
-            } else {
-                cleanupRecognizer()
-                onFriendlyError("Couldn't start listening right now. Please tap again.")
-            }
+            advanceToNextAttempt(primaryLocale, token)
         }
     }
 
-    private fun buildRecognizerIntent(primaryLocale: String, preferOffline: Boolean): Intent {
+    private fun advanceToNextAttempt(primaryLocale: String, token: Int) {
+        if (token != sessionToken) return
+        val nextIndex = attemptIndex + 1
+        if (nextIndex < attemptQueue.size) {
+            cleanupRecognizer(notifyStopped = false)
+            // Brief 150ms delay lets the previous disconnected binder release cleanly
+            mainHandler.postDelayed({
+                if (token == sessionToken && isListening) {
+                    runAttempt(primaryLocale, nextIndex, token)
+                }
+            }, 150L)
+        } else {
+            cleanupRecognizer(notifyStopped = true)
+            onFriendlyError("Voice service disconnected. Please enable 'Speech Recognition & Synthesis from Google' in Phone Settings.")
+        }
+    }
+
+    private fun createRecognizerFor(attempt: EngineAttempt): SpeechRecognizer? {
+        return runCatching {
+            when (attempt.backend) {
+                EngineBackend.ON_DEVICE_RECOGNIZER -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                    } else {
+                        null
+                    }
+                }
+                EngineBackend.EXPLICIT_COMPONENT -> {
+                    val comp = attempt.component ?: return@runCatching null
+                    SpeechRecognizer.createSpeechRecognizer(context, comp)
+                }
+                EngineBackend.DEFAULT_RECOGNIZER -> {
+                    SpeechRecognizer.createSpeechRecognizer(context)
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun buildRecognizerIntent(primaryLocale: String, attempt: EngineAttempt): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -187,7 +352,6 @@ class IndianSpeechEngine(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
 
-            // Pause-to-stop hint for Android's recognizer
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
                 currentPauseMs
@@ -196,22 +360,20 @@ class IndianSpeechEngine(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
                 currentPauseMs
             )
-            putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                1200L
-            )
 
-            if (preferOffline) {
+            if (attempt.preferOfflineExtra) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
 
-            // Android 13+ automatic multi-language detection + auto punctuation
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && attempt.enableAutoLangDetect) {
                 putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
                 putStringArrayListExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
                     INDIAN_LOCALES
                 )
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && attempt.enableFormatting) {
                 putExtra(
                     RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                     RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY
@@ -222,15 +384,22 @@ class IndianSpeechEngine(
 
     private fun createListener(
         primaryLocale: String,
-        usedOnDevice: Boolean
+        attempt: EngineAttempt,
+        token: Int
     ): RecognitionListener {
         return object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                runCatching { resetSilenceTimer(currentPauseMs + 2500L) }
+                runCatching {
+                    if (token != sessionToken) return@runCatching
+                    // Remember this working backend/config for instant future taps
+                    lastWorkingAttempt = attempt
+                    resetSilenceTimer(currentPauseMs + 3000L)
+                }
             }
 
             override fun onBeginningOfSpeech() {
                 runCatching {
+                    if (token != sessionToken) return@runCatching
                     sessionStartMs = System.currentTimeMillis()
                     resetSilenceTimer(currentPauseMs + 4000L)
                 }
@@ -238,6 +407,7 @@ class IndianSpeechEngine(
 
             override fun onRmsChanged(rmsdB: Float) {
                 runCatching {
+                    if (token != sessionToken) return@runCatching
                     if (rmsdB > 2.5f) {
                         resetSilenceTimer(currentPauseMs)
                     }
@@ -263,6 +433,7 @@ class IndianSpeechEngine(
 
             override fun onPartialResults(partialResults: Bundle?) {
                 runCatching {
+                    if (token != sessionToken) return@runCatching
                     val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val latest = partials?.firstOrNull()?.trim().orEmpty()
                     if (latest.isNotEmpty()) {
@@ -274,26 +445,27 @@ class IndianSpeechEngine(
 
             override fun onResults(results: Bundle?) {
                 runCatching {
+                    if (token != sessionToken) return@runCatching
                     cancelSilenceTimer()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val topText = matches?.firstOrNull()?.trim().orEmpty()
                     val topConfidence = confidences?.firstOrNull() ?: 1.0f
 
-                    // Older Android (< 13): if en-IN looked very uncertain and we haven't tried hi-IN yet, retry hi-IN
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+                    // If auto language detection was disabled and en-IN looked very uncertain, retry once with hi-IN
+                    if (!attempt.enableAutoLangDetect &&
                         primaryLocale == "en-IN" &&
                         !retriedHindiFallback &&
                         (topText.isEmpty() || (topConfidence in 0.01f..0.42f))
                     ) {
                         retriedHindiFallback = true
                         detectedLocale = "hi-IN"
-                        startInternal(primaryLocale = "hi-IN", forceOffline = usedOnDevice)
+                        runAttempt(primaryLocale = "hi-IN", index = attemptIndex, token = token)
                         return@runCatching
                     }
 
                     val finalText = topText.ifEmpty { lastPartialText.trim() }
-                    cleanupRecognizer()
+                    cleanupRecognizer(notifyStopped = true)
 
                     if (finalText.isEmpty()) {
                         onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
@@ -301,45 +473,50 @@ class IndianSpeechEngine(
                         emitFormattedResult(finalText)
                     }
                 }.onFailure {
-                    cleanupRecognizer()
+                    cleanupRecognizer(notifyStopped = true)
                     onFriendlyError("Couldn't process that recording. Please tap again.")
                 }
             }
 
             override fun onError(error: Int) {
                 runCatching {
+                    if (token != sessionToken) return@runCatching
                     cancelSilenceTimer()
 
-                    // If offline/on-device failed and internet is available, retry seamlessly online
-                    if (usedOnDevice &&
-                        hasInternet() &&
+                    // Automatically recover from server disconnect (11), unsupported language (12/13),
+                    // client (5), or server (4) by advancing cleanly to the next tier
+                    val isRecoverableBackendError =
                         error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
-                        error != SpeechRecognizer.ERROR_AUDIO &&
-                        error != SpeechRecognizer.ERROR_NO_MATCH &&
-                        error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                    ) {
-                        startInternal(primaryLocale = primaryLocale, forceOffline = false)
+                            error != SpeechRecognizer.ERROR_AUDIO &&
+                            error != SpeechRecognizer.ERROR_NO_MATCH &&
+                            error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+
+                    if (isRecoverableBackendError && attemptIndex + 1 < attemptQueue.size) {
+                        if (lastWorkingAttempt == attempt) {
+                            lastWorkingAttempt = null
+                        }
+                        advanceToNextAttempt(primaryLocale, token)
                         return@runCatching
                     }
 
-                    // If we already captured partial words before timeout, deliver them instead of throwing away
+                    // Deliver any partial text already captured before timeout
                     val partialFallback = lastPartialText.trim()
                     if (partialFallback.isNotEmpty() &&
                         (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
                     ) {
-                        cleanupRecognizer()
+                        cleanupRecognizer(notifyStopped = true)
                         emitFormattedResult(partialFallback)
                         return@runCatching
                     }
 
-                    cleanupRecognizer()
+                    cleanupRecognizer(notifyStopped = true)
 
                     val friendlyMessage = when (error) {
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                             "Microphone permission is off. Please enable it in VoiceBubble."
                         SpeechRecognizer.ERROR_NETWORK,
                         SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                            "No internet right now. Download Hindi & Indian English offline packs in Google Settings for offline use."
+                            "No internet right now. Download Hindi & Indian English offline packs in Google Settings."
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
                             "Voice recognizer is busy for a moment. Please tap again."
                         SpeechRecognizer.ERROR_NO_MATCH,
@@ -348,11 +525,11 @@ class IndianSpeechEngine(
                         SpeechRecognizer.ERROR_AUDIO ->
                             "Couldn't access the microphone. Another app may be using it."
                         else ->
-                            "Voice recognition paused (code $error). Please tap the bubble to try again."
+                            "Speech service unavailable (code $error). Check that 'Speech Recognition & Synthesis from Google' is enabled."
                     }
                     onFriendlyError(friendlyMessage)
                 }.onFailure {
-                    cleanupRecognizer()
+                    cleanupRecognizer(notifyStopped = true)
                 }
             }
 
@@ -377,10 +554,6 @@ class IndianSpeechEngine(
         )
     }
 
-    /**
-     * Identifies Indian scripts accurately directly from Unicode blocks so History
-     * always displays the true script/language even on older Android versions.
-     */
     private fun inferLocaleFromScript(text: String, reportedLocale: String): String {
         for (ch in text) {
             val code = ch.code
@@ -398,10 +571,6 @@ class IndianSpeechEngine(
         return if (reportedLocale in LOCALE_NAMES) reportedLocale else "en-IN"
     }
 
-    /**
-     * Adds subtle sentence capitalization and ending punctuation when older
-     * recognizers return unpunctuated text, while preserving Android 13+ formatting.
-     */
     private fun applyGentlePunctuation(input: String, localeCode: String): String {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return trimmed
@@ -447,9 +616,11 @@ class IndianSpeechEngine(
         mainHandler.removeCallbacks(silenceStopRunnable)
     }
 
-    private fun cleanupRecognizer() {
-        isListening = false
-        onListeningChanged(false)
+    private fun cleanupRecognizer(notifyStopped: Boolean) {
+        if (notifyStopped) {
+            isListening = false
+            onListeningChanged(false)
+        }
         runCatching {
             recognizer?.cancel()
             recognizer?.destroy()

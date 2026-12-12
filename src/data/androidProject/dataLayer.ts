@@ -98,7 +98,7 @@ data class BubbleSettings(
     val typingSpeedWpm: Int = 35,          // Default 35 WPM on phone keyboard
     val autoStopPauseMs: Long = 2000L,     // Default ~2 seconds pause
     val startOnBoot: Boolean = false,
-    val preferOnDevice: Boolean = true,
+    val preferOnDevice: Boolean = false,
     val bubbleYPositionPx: Int = 420,
     val bubbleSnapRight: Boolean = true
 )
@@ -123,7 +123,7 @@ class SettingsRepository(private val context: Context) {
             typingSpeedWpm = (prefs[Keys.TYPING_SPEED_WPM] ?: 35).coerceIn(15, 90),
             autoStopPauseMs = (prefs[Keys.AUTO_STOP_PAUSE_MS] ?: 2000L).coerceIn(1000L, 4500L),
             startOnBoot = prefs[Keys.START_ON_BOOT] ?: false,
-            preferOnDevice = prefs[Keys.PREFER_ON_DEVICE] ?: true,
+            preferOnDevice = prefs[Keys.PREFER_ON_DEVICE] ?: false,
             bubbleYPositionPx = prefs[Keys.BUBBLE_Y_POS] ?: 420,
             bubbleSnapRight = prefs[Keys.BUBBLE_SNAP_RIGHT] ?: true
         )
