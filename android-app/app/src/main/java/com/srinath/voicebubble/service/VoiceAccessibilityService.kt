@@ -19,8 +19,8 @@ enum class InsertResult {
 
 /**
  * Finds the currently focused editable field across WhatsApp, Gmail, Chrome, Word,
- * Google Docs, notes, and third-party apps, and inserts text right at the cursor
- * without overwriting existing text.
+ * Google Docs, notes, and third-party apps, and inserts live dictated phrases right
+ * at the cursor without overwriting existing text.
  */
 class VoiceAccessibilityService : AccessibilityService() {
 
@@ -57,7 +57,10 @@ class VoiceAccessibilityService : AccessibilityService() {
     private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
         // 1. Check active window input focus first
         rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { node ->
-            if (node.isEditable && !node.isPassword) return node
+            if (node.isEditable && !node.isPassword) {
+                node.refresh()
+                return node
+            }
         }
 
         // 2. Search across interactive windows (helpful when floating overlay is on screen)
@@ -65,6 +68,7 @@ class VoiceAccessibilityService : AccessibilityService() {
             val root = window.root ?: continue
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null && focused.isEditable && !focused.isPassword) {
+                focused.refresh()
                 return focused
             }
         }
@@ -79,7 +83,8 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     private fun insertAtCursorInternal(rawText: String): InsertResult {
-        val textToInsert = rawText.trim()
+        // Preserve intentional leading/trailing newlines while stripping stray spaces
+        val textToInsert = rawText.trim(' ', '\t')
         if (textToInsert.isEmpty()) return InsertResult.COPIED_FALLBACK
 
         val node = findFocusedEditableNode()
@@ -100,8 +105,16 @@ class VoiceAccessibilityService : AccessibilityService() {
         val before = existingText.substring(0, selStart)
         val after = existingText.substring(selEnd)
 
-        val needsLeadingSpace = before.isNotEmpty() && !before.last().isWhitespace()
-        val needsTrailingSpace = after.isNotEmpty() && !after.first().isWhitespace()
+        val startsWithPunctOrNewline = textToInsert.first() in setOf('\n', '.', ',', '?', '!', ':', ';', '।')
+        val endsWithNewline = textToInsert.endsWith("\n")
+
+        val needsLeadingSpace = before.isNotEmpty() &&
+            !before.last().isWhitespace() &&
+            !startsWithPunctOrNewline
+        val needsTrailingSpace = after.isNotEmpty() &&
+            !after.first().isWhitespace() &&
+            !endsWithNewline
+
         val piece = buildString {
             if (needsLeadingSpace) append(' ')
             append(textToInsert)

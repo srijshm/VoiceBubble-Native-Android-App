@@ -62,6 +62,18 @@ class VoiceBubbleViewModel(application: Application) : AndroidViewModel(applicat
         settingsRepo.setAutoStopPauseMs(ms)
     }
 
+    fun setContinuousListening(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setContinuousListening(enabled)
+    }
+
+    fun setShowLivePreview(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setShowLivePreview(enabled)
+    }
+
+    fun setSmartPunctuation(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setSmartPunctuation(enabled)
+    }
+
     fun setStartOnBoot(enabled: Boolean) = viewModelScope.launch {
         settingsRepo.setStartOnBoot(enabled)
     }

@@ -47,9 +47,11 @@ class FloatingBubbleService : Service() {
     private lateinit var speechEngine: IndianSpeechEngine
     private var bubbleView: BubbleView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var livePreviewView: LivePreviewView? = null
 
     private var currentSettings = BubbleSettings()
     private var listening = false
+    private var lastCommittedPreview = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -65,20 +67,46 @@ class FloatingBubbleService : Service() {
                         listening = active
                         _isListeningFlow.value = active
                         bubbleView?.setListening(active)
+                        if (active) {
+                            lastCommittedPreview = ""
+                            if (currentSettings.showLivePreview) {
+                                showLivePreviewOverlay()
+                            }
+                        } else {
+                            hideLivePreviewOverlay()
+                        }
                     }
                 }
             },
-            onResult = { result ->
-                runCatching {
-                    VoiceAccessibilityService.insertTextAtCursor(applicationContext, result.text)
+            onPartialText = { partial ->
+                mainHandler.post {
+                    runCatching {
+                        if (listening && currentSettings.showLivePreview) {
+                            showLivePreviewOverlay()
+                            livePreviewView?.updateCaption(partial, lastCommittedPreview)
+                        }
+                    }
                 }
+            },
+            onPhraseFinalized = { phrase ->
+                mainHandler.post {
+                    runCatching {
+                        VoiceAccessibilityService.insertTextAtCursor(applicationContext, phrase.text)
+                        lastCommittedPreview = phrase.text
+                        if (listening && currentSettings.showLivePreview) {
+                            livePreviewView?.updateCaption("", lastCommittedPreview)
+                        }
+                    }
+                }
+            },
+            onSessionCompleted = { fullSession ->
                 serviceScope.launch(Dispatchers.IO) {
                     runCatching {
                         app.dictationRepository.recordDictation(
-                            text = result.text,
-                            languageCode = result.languageCode,
-                            languageName = result.languageName,
-                            speakingDurationMs = result.speakingDurationMs
+                            text = fullSession.text,
+                            languageCode = fullSession.languageCode,
+                            languageName = fullSession.languageName,
+                            speakingDurationMs = fullSession.speakingDurationMs
                         )
                     }
                 }
@@ -90,7 +118,7 @@ class FloatingBubbleService : Service() {
             }
         )
 
-        // Observe settings live so opacity & size sliders update the bubble immediately
+        // Observe settings live so opacity, size, and preview toggles update immediately
         serviceScope.launch {
             app.settingsRepository.settingsFlow.collect { settings ->
                 val sizeChanged = settings.bubbleSizeDp != currentSettings.bubbleSizeDp
@@ -98,6 +126,9 @@ class FloatingBubbleService : Service() {
                 bubbleView?.setBubbleOpacity(settings.bubbleOpacity)
                 if (sizeChanged) {
                     updateBubbleSize(settings.bubbleSizeDp)
+                }
+                if (!settings.showLivePreview) {
+                    hideLivePreviewOverlay()
                 }
             }
         }
@@ -145,12 +176,44 @@ class FloatingBubbleService : Service() {
         _isRunningFlow.value = false
         _isListeningFlow.value = false
         speechEngine.destroy()
+        hideLivePreviewOverlay()
         bubbleView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
         bubbleView = null
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun showLivePreviewOverlay() {
+        if (livePreviewView != null) return
+        runCatching {
+            val screenWidth = resources.displayMetrics.widthPixels
+            val cardWidth = (screenWidth - dp(32)).coerceAtLeast(dp(220))
+            val previewParams = WindowManager.LayoutParams(
+                cardWidth,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(48)
+            }
+            val view = LivePreviewView(this)
+            view.updateCaption("", "")
+            windowManager.addView(view, previewParams)
+            livePreviewView = view
+        }
+    }
+
+    private fun hideLivePreviewOverlay() {
+        livePreviewView?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        livePreviewView = null
     }
 
     private fun startForegroundSafely(): Boolean {
@@ -323,13 +386,16 @@ class FloatingBubbleService : Service() {
             } else {
                 speechEngine.startListening(
                     pauseLengthMs = currentSettings.autoStopPauseMs,
-                    preferOnDevice = currentSettings.preferOnDevice
+                    preferOnDevice = currentSettings.preferOnDevice,
+                    continuous = currentSettings.continuousListening,
+                    smartPunctuation = currentSettings.smartPunctuation
                 )
             }
         }.onFailure {
             listening = false
             _isListeningFlow.value = false
             bubbleView?.setListening(false)
+            hideLivePreviewOverlay()
             mainHandler.post {
                 Toast.makeText(
                     applicationContext,
@@ -364,7 +430,6 @@ class FloatingBubbleService : Service() {
     }
 
     private fun bubbleOuterPx(sizeDp: Int): Int {
-        // Extra 36% breathing room around the circle so the gentle pulse ring never clips
         return dp((sizeDp * 1.38f).toInt())
     }
 

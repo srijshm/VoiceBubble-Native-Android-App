@@ -175,6 +175,18 @@ class VoiceBubbleViewModel(application: Application) : AndroidViewModel(applicat
         settingsRepo.setAutoStopPauseMs(ms)
     }
 
+    fun setContinuousListening(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setContinuousListening(enabled)
+    }
+
+    fun setShowLivePreview(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setShowLivePreview(enabled)
+    }
+
+    fun setSmartPunctuation(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.setSmartPunctuation(enabled)
+    }
+
     fun setStartOnBoot(enabled: Boolean) = viewModelScope.launch {
         settingsRepo.setStartOnBoot(enabled)
     }
@@ -296,7 +308,7 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.3",
+                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.4",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SlateMuted
                 )
@@ -410,7 +422,7 @@ fun HomeScreen(
                         )
                         Text(
                             text = if (isBubbleRunning) {
-                                "Drag it to any edge. Tap once to speak, tap again or pause 2s to finish."
+                                "Drag it to any edge. Tap once to speak continuously with live text, tap again when finished."
                             } else {
                                 "Turn it on to dictate into WhatsApp, Gmail, Chrome, Docs, and any app."
                             },
@@ -1141,6 +1153,9 @@ fun SettingsScreen(
     onSizeChange: (Int) -> Unit,
     onTypingSpeedChange: (Int) -> Unit,
     onAutoStopChange: (Long) -> Unit,
+    onContinuousChange: (Boolean) -> Unit,
+    onLivePreviewChange: (Boolean) -> Unit,
+    onSmartPunctuationChange: (Boolean) -> Unit,
     onStartOnBootChange: (Boolean) -> Unit,
     onPreferOnDeviceChange: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit
@@ -1251,14 +1266,41 @@ fun SettingsScreen(
                     color = SlateInk
                 )
 
-                // Auto-stop pause length
+                ToggleRow(
+                    title = "Continuous dictation",
+                    subtitle = "Keeps listening across pauses and long speeches until you tap the bubble or stay silent.",
+                    checked = settings.continuousListening,
+                    onCheckedChange = onContinuousChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                ToggleRow(
+                    title = "Show live text while speaking",
+                    subtitle = "Displays a floating live caption bar at the top while typing each sentence at your cursor.",
+                    checked = settings.showLivePreview,
+                    onCheckedChange = onLivePreviewChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                ToggleRow(
+                    title = "Smart punctuation & grammar",
+                    subtitle = "Adds full stops, commas, question marks, capitalization & spoken commands (say 'comma', 'full stop', 'new line').",
+                    checked = settings.smartPunctuation,
+                    onCheckedChange = onSmartPunctuationChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                // Auto-stop silence length (2s - 10s)
                 Column {
                     val pauseSeconds = settings.autoStopPauseMs / 1000.0
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Auto-stop pause", style = MaterialTheme.typography.bodyLarge, color = SlateInk)
+                        Text("Auto-stop after silence", style = MaterialTheme.typography.bodyLarge, color = SlateInk)
                         Text(
                             String.format(java.util.Locale.US, "%.1f sec", pauseSeconds),
                             style = MaterialTheme.typography.bodyLarge,
@@ -1267,13 +1309,18 @@ fun SettingsScreen(
                     }
                     Slider(
                         value = settings.autoStopPauseMs.toFloat(),
-                        onValueChange = { onAutoStopChange((it / 250f).roundToInt() * 250L) },
-                        valueRange = 1000f..4000f,
+                        onValueChange = { onAutoStopChange((it / 500f).roundToInt() * 500L) },
+                        valueRange = 2000f..10000f,
                         colors = SliderDefaults.colors(
                             thumbColor = IndigoPrimary,
                             activeTrackColor = IndigoPrimary,
                             inactiveTrackColor = IndigoSoft
                         )
+                    )
+                    Text(
+                        text = "Stops automatically only after this many seconds of complete silence.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SlateMuted
                     )
                 }
 
@@ -1594,6 +1641,9 @@ private fun VoiceBubbleRoot(vm: VoiceBubbleViewModel = viewModel()) {
                     onSizeChange = vm::setBubbleSizeDp,
                     onTypingSpeedChange = vm::setTypingSpeedWpm,
                     onAutoStopChange = vm::setAutoStopPauseMs,
+                    onContinuousChange = vm::setContinuousListening,
+                    onLivePreviewChange = vm::setShowLivePreview,
+                    onSmartPunctuationChange = vm::setSmartPunctuation,
                     onStartOnBootChange = vm::setStartOnBoot,
                     onPreferOnDeviceChange = vm::setPreferOnDevice,
                     onOpenBatterySettings = { PermissionHelper.openBatteryOptimizationSettings(context) }

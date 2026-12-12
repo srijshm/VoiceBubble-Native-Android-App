@@ -41,6 +41,9 @@ fun SettingsScreen(
     onSizeChange: (Int) -> Unit,
     onTypingSpeedChange: (Int) -> Unit,
     onAutoStopChange: (Long) -> Unit,
+    onContinuousChange: (Boolean) -> Unit,
+    onLivePreviewChange: (Boolean) -> Unit,
+    onSmartPunctuationChange: (Boolean) -> Unit,
     onStartOnBootChange: (Boolean) -> Unit,
     onPreferOnDeviceChange: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit
@@ -151,14 +154,41 @@ fun SettingsScreen(
                     color = SlateInk
                 )
 
-                // Auto-stop pause length
+                ToggleRow(
+                    title = "Continuous dictation",
+                    subtitle = "Keeps listening across pauses and long speeches until you tap the bubble or stay silent.",
+                    checked = settings.continuousListening,
+                    onCheckedChange = onContinuousChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                ToggleRow(
+                    title = "Show live text while speaking",
+                    subtitle = "Displays a floating live caption bar at the top while typing each sentence at your cursor.",
+                    checked = settings.showLivePreview,
+                    onCheckedChange = onLivePreviewChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                ToggleRow(
+                    title = "Smart punctuation & grammar",
+                    subtitle = "Adds full stops, commas, question marks, capitalization & spoken commands (say 'comma', 'full stop', 'new line').",
+                    checked = settings.smartPunctuation,
+                    onCheckedChange = onSmartPunctuationChange
+                )
+
+                HorizontalDivider(color = HairlineBorder)
+
+                // Auto-stop silence length (2s - 10s)
                 Column {
                     val pauseSeconds = settings.autoStopPauseMs / 1000.0
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Auto-stop pause", style = MaterialTheme.typography.bodyLarge, color = SlateInk)
+                        Text("Auto-stop after silence", style = MaterialTheme.typography.bodyLarge, color = SlateInk)
                         Text(
                             String.format(java.util.Locale.US, "%.1f sec", pauseSeconds),
                             style = MaterialTheme.typography.bodyLarge,
@@ -167,13 +197,18 @@ fun SettingsScreen(
                     }
                     Slider(
                         value = settings.autoStopPauseMs.toFloat(),
-                        onValueChange = { onAutoStopChange((it / 250f).roundToInt() * 250L) },
-                        valueRange = 1000f..4000f,
+                        onValueChange = { onAutoStopChange((it / 500f).roundToInt() * 500L) },
+                        valueRange = 2000f..10000f,
                         colors = SliderDefaults.colors(
                             thumbColor = IndigoPrimary,
                             activeTrackColor = IndigoPrimary,
                             inactiveTrackColor = IndigoSoft
                         )
+                    )
+                    Text(
+                        text = "Stops automatically only after this many seconds of complete silence.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SlateMuted
                     )
                 }
 

@@ -96,7 +96,7 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.3",
+                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.4",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SlateMuted
                 )
@@ -210,7 +210,7 @@ fun HomeScreen(
                         )
                         Text(
                             text = if (isBubbleRunning) {
-                                "Drag it to any edge. Tap once to speak, tap again or pause 2s to finish."
+                                "Drag it to any edge. Tap once to speak continuously with live text, tap again when finished."
                             } else {
                                 "Turn it on to dictate into WhatsApp, Gmail, Chrome, Docs, and any app."
                             },

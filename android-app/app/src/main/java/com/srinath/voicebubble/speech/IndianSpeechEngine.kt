@@ -38,18 +38,21 @@ private data class EngineAttempt(
 )
 
 /**
- * 100% free speech-to-text engine built on Android's native SpeechRecognizer.
- * - Automatically self-heals from Android 13-15 code 11 (ERROR_SERVER_DISCONNECTED) by
- *   trying full Android 13+ Indian multi-language detection first, then clean standard intent,
- *   then explicit Google RecognitionService components discovered via PackageManager, then
- *   on-device recognition. Remembers the first working configuration for instant future taps.
- * - Supports Indian English, Hindi (Devanagari), Tamil, Telugu, Kannada, Malayalam, Marathi,
- *   Bengali, Gujarati, and Punjabi with gentle punctuation and configurable pause-to-stop.
+ * 100% free continuous speech-to-text engine built on Android's native SpeechRecognizer.
+ * - Never cuts you off mid-sentence: automatically restarts seamlessly between breaths
+ *   in continuous mode until you tap the bubble or stay silent for your chosen silence duration.
+ * - Streams live partial words for real-time on-screen preview and commits each finished
+ *   phrase immediately into your cursor.
+ * - Self-heals from Android 13-15 code 11 disconnects while preserving Google's built-in
+ *   formatting whenever supported, plus SmartPunctuator for reliable commas, full stops,
+ *   question marks, capitalization, and spoken commands.
  */
 class IndianSpeechEngine(
     private val context: Context,
     private val onListeningChanged: (Boolean) -> Unit,
-    private val onResult: (SpeechResult) -> Unit,
+    private val onPartialText: (String) -> Unit,
+    private val onPhraseFinalized: (SpeechResult) -> Unit,
+    private val onSessionCompleted: (SpeechResult) -> Unit,
     private val onFriendlyError: (String) -> Unit
 ) {
 
@@ -84,32 +87,48 @@ class IndianSpeechEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var isListening = false
+
     private var sessionStartMs = 0L
+    private var lastSpeechActivityMs = 0L
     private var detectedLocale = "en-IN"
     private var lastPartialText = ""
-    private var currentPauseMs = 2000L
-    private var retriedHindiFallback = false
+
+    private var currentPauseMs = 4000L
+    private var continuousMode = true
+    private var smartPunctuationEnabled = true
+    private var preferOnDeviceMode = false
+
+    private val sessionChunks = mutableListOf<String>()
+    private var sessionPrimaryLocale = "en-IN"
 
     private var attemptQueue: List<EngineAttempt> = emptyList()
     private var attemptIndex = 0
     private var lastWorkingAttempt: EngineAttempt? = null
     private var sessionToken = 0
+    private var segmentToken = 0
 
-    private val silenceStopRunnable = Runnable {
-        if (isListening) {
-            stopListening()
-        }
-    }
-
-    fun startListening(pauseLengthMs: Long, preferOnDevice: Boolean) {
+    fun startListening(
+        pauseLengthMs: Long,
+        preferOnDevice: Boolean,
+        continuous: Boolean,
+        smartPunctuation: Boolean
+    ) {
         mainHandler.post {
             if (isListening) return@post
 
             sessionToken++
-            currentPauseMs = pauseLengthMs.coerceIn(1000L, 4500L)
-            retriedHindiFallback = false
+            segmentToken++
+            currentPauseMs = pauseLengthMs.coerceIn(2000L, 10000L)
+            preferOnDeviceMode = preferOnDevice
+            continuousMode = continuous
+            smartPunctuationEnabled = smartPunctuation
+
             detectedLocale = "en-IN"
+            sessionPrimaryLocale = "en-IN"
             lastPartialText = ""
+            sessionChunks.clear()
+            sessionStartMs = System.currentTimeMillis()
+            lastSpeechActivityMs = sessionStartMs
 
             attemptQueue = buildAttemptQueue(preferOnDevice)
             attemptIndex = 0
@@ -122,33 +141,40 @@ class IndianSpeechEngine(
 
             isListening = true
             onListeningChanged(true)
+            onPartialText("")
             runAttempt(primaryLocale = "en-IN", index = 0, token = sessionToken)
         }
     }
 
     fun stopListening() {
         mainHandler.post {
-            cancelSilenceTimer()
             if (!isListening) return@post
+            val stoppingToken = sessionToken
+            // Invalidate further automatic restarts
+            sessionToken++
+
+            val remainingPartial = lastPartialText.trim()
+            lastPartialText = ""
+
             runCatching { recognizer?.stopListening() }
-            val currentToken = sessionToken
-            mainHandler.postDelayed({
-                if (isListening && currentToken == sessionToken) {
-                    val fallback = lastPartialText.trim()
-                    cleanupRecognizer(notifyStopped = true)
-                    if (fallback.isNotEmpty()) {
-                        emitFormattedResult(fallback)
-                    }
-                }
-            }, 1500L)
+            cleanupRecognizer(notifyStopped = true)
+            onPartialText("")
+
+            // Commit any partial words spoken right before tapping stop so nothing is lost
+            if (remainingPartial.isNotEmpty()) {
+                commitPhrase(remainingPartial)
+            }
+
+            finishSessionIfHasContent(stoppingToken)
         }
     }
 
     fun destroy() {
         mainHandler.post {
             sessionToken++
-            cancelSilenceTimer()
+            segmentToken++
             cleanupRecognizer(notifyStopped = true)
+            onPartialText("")
         }
     }
 
@@ -160,7 +186,6 @@ class IndianSpeechEngine(
             runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
         val components = discoverRecognitionComponents()
 
-        // If a configuration already connected cleanly in this session, put it first
         lastWorkingAttempt?.let { saved ->
             if (online || saved.backend == EngineBackend.ON_DEVICE_RECOGNIZER) {
                 list.add(saved)
@@ -172,7 +197,7 @@ class IndianSpeechEngine(
                 list.add(
                     EngineAttempt(
                         backend = EngineBackend.ON_DEVICE_RECOGNIZER,
-                        enableAutoLangDetect = true,
+                        enableAutoLangDetect = false,
                         enableFormatting = true,
                         preferOfflineExtra = true
                     )
@@ -189,7 +214,7 @@ class IndianSpeechEngine(
         }
 
         if (hasStandard) {
-            // Tier 1: Android 13+ automatic multi-language detection
+            // Tier 1: Full Android 13+ auto language detection + Google auto-formatting
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 list.add(
                     EngineAttempt(
@@ -199,8 +224,17 @@ class IndianSpeechEngine(
                         preferOfflineExtra = preferOnDevice
                     )
                 )
+                // Tier 2: Google auto-formatting WITHOUT multi-language detect (avoids OEM code 11 while keeping neural punctuation!)
+                list.add(
+                    EngineAttempt(
+                        backend = EngineBackend.DEFAULT_RECOGNIZER,
+                        enableAutoLangDetect = false,
+                        enableFormatting = true,
+                        preferOfflineExtra = false
+                    )
+                )
             }
-            // Tier 2: Clean standard intent (avoids Android 13-15 code 11 disconnect on many OEMs)
+            // Tier 3: Clean standard intent
             list.add(
                 EngineAttempt(
                     backend = EngineBackend.DEFAULT_RECOGNIZER,
@@ -211,8 +245,19 @@ class IndianSpeechEngine(
             )
         }
 
-        // Tier 3: Explicitly bind to discovered Google/system RecognitionService components
+        // Tier 4: Explicit Google/system RecognitionService components (try with formatting first, then clean)
         for (component in components) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                list.add(
+                    EngineAttempt(
+                        backend = EngineBackend.EXPLICIT_COMPONENT,
+                        component = component,
+                        enableAutoLangDetect = false,
+                        enableFormatting = true,
+                        preferOfflineExtra = false
+                    )
+                )
+            }
             list.add(
                 EngineAttempt(
                     backend = EngineBackend.EXPLICIT_COMPONENT,
@@ -224,7 +269,7 @@ class IndianSpeechEngine(
             )
         }
 
-        // Tier 4: On-device recognizer clean fallback
+        // Tier 5: On-device recognizer clean fallback
         if (hasOnDevice) {
             list.add(
                 EngineAttempt(
@@ -252,7 +297,6 @@ class IndianSpeechEngine(
                 context.packageManager.queryIntentServices(queryIntent, 0)
             }
 
-            // Prioritize Google's official speech services first
             resolved
                 .mapNotNull { info ->
                     val si = info.serviceInfo ?: return@mapNotNull null
@@ -271,14 +315,18 @@ class IndianSpeechEngine(
     }
 
     private fun runAttempt(primaryLocale: String, index: Int, token: Int) {
-        if (token != sessionToken) return
+        if (token != sessionToken || !isListening) return
         if (index >= attemptQueue.size) {
-            cleanupRecognizer(notifyStopped = true)
-            onFriendlyError("Speech service couldn't connect. Open Play Store and update 'Speech Recognition & Synthesis from Google'.")
+            finishSessionOrShowError(
+                token,
+                "Speech service couldn't connect. Open Play Store and update 'Speech Recognition & Synthesis from Google'."
+            )
             return
         }
 
         attemptIndex = index
+        segmentToken++
+        val activeSegment = segmentToken
         val attempt = attemptQueue[index]
         cleanupRecognizer(notifyStopped = false)
 
@@ -290,32 +338,47 @@ class IndianSpeechEngine(
             }
 
             recognizer = sr
-            sr.setRecognitionListener(createListener(primaryLocale, attempt, token))
+            sr.setRecognitionListener(createListener(primaryLocale, attempt, token, activeSegment))
             val intent = buildRecognizerIntent(primaryLocale, attempt)
-            sessionStartMs = System.currentTimeMillis()
             sr.startListening(intent)
         } catch (_: SecurityException) {
             cleanupRecognizer(notifyStopped = true)
+            onPartialText("")
             onFriendlyError("Microphone permission is needed. Open VoiceBubble to turn it on.")
         } catch (_: Throwable) {
             advanceToNextAttempt(primaryLocale, token)
         }
     }
 
+    private fun restartContinuousSegment(token: Int, delayMs: Long = 120L) {
+        if (token != sessionToken || !isListening) return
+        cleanupRecognizer(notifyStopped = false)
+        mainHandler.postDelayed({
+            if (token == sessionToken && isListening) {
+                // Use the proven working attempt immediately on restart
+                val startIndex = lastWorkingAttempt?.let { saved ->
+                    attemptQueue.indexOf(saved).takeIf { it >= 0 }
+                } ?: attemptIndex.coerceIn(0, (attemptQueue.size - 1).coerceAtLeast(0))
+                runAttempt(primaryLocale = "en-IN", index = startIndex, token = token)
+            }
+        }, delayMs)
+    }
+
     private fun advanceToNextAttempt(primaryLocale: String, token: Int) {
-        if (token != sessionToken) return
+        if (token != sessionToken || !isListening) return
         val nextIndex = attemptIndex + 1
         if (nextIndex < attemptQueue.size) {
             cleanupRecognizer(notifyStopped = false)
-            // Brief 150ms delay lets the previous disconnected binder release cleanly
             mainHandler.postDelayed({
                 if (token == sessionToken && isListening) {
                     runAttempt(primaryLocale, nextIndex, token)
                 }
             }, 150L)
         } else {
-            cleanupRecognizer(notifyStopped = true)
-            onFriendlyError("Voice service disconnected. Please enable 'Speech Recognition & Synthesis from Google' in Phone Settings.")
+            finishSessionOrShowError(
+                token,
+                "Voice service disconnected. Please enable 'Speech Recognition & Synthesis from Google' in Phone Settings."
+            )
         }
     }
 
@@ -341,6 +404,13 @@ class IndianSpeechEngine(
     }
 
     private fun buildRecognizerIntent(primaryLocale: String, attempt: EngineAttempt): Intent {
+        // Give each segment a generous silence window so Android doesn't cut off natural breaths
+        val segmentSilenceMs = if (continuousMode) {
+            currentPauseMs.coerceAtLeast(3500L)
+        } else {
+            currentPauseMs
+        }
+
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -354,11 +424,15 @@ class IndianSpeechEngine(
 
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                currentPauseMs
+                segmentSilenceMs
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                currentPauseMs
+                segmentSilenceMs
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                if (continuousMode) 8000L else 1500L
             )
 
             if (attempt.preferOfflineExtra) {
@@ -385,40 +459,36 @@ class IndianSpeechEngine(
     private fun createListener(
         primaryLocale: String,
         attempt: EngineAttempt,
-        token: Int
+        token: Int,
+        activeSegment: Int
     ): RecognitionListener {
         return object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
-                    // Remember this working backend/config for instant future taps
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
                     lastWorkingAttempt = attempt
-                    resetSilenceTimer(currentPauseMs + 3000L)
                 }
             }
 
             override fun onBeginningOfSpeech() {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
-                    sessionStartMs = System.currentTimeMillis()
-                    resetSilenceTimer(currentPauseMs + 4000L)
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
+                    lastSpeechActivityMs = System.currentTimeMillis()
                 }
             }
 
             override fun onRmsChanged(rmsdB: Float) {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
-                    if (rmsdB > 2.5f) {
-                        resetSilenceTimer(currentPauseMs)
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
+                    if (rmsdB > 4.0f) {
+                        lastSpeechActivityMs = System.currentTimeMillis()
                     }
                 }
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
-            override fun onEndOfSpeech() {
-                runCatching { cancelSilenceTimer() }
-            }
+            override fun onEndOfSpeech() = Unit
 
             override fun onLanguageDetection(results: Bundle) {
                 runCatching {
@@ -433,58 +503,104 @@ class IndianSpeechEngine(
 
             override fun onPartialResults(partialResults: Bundle?) {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
                     val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val latest = partials?.firstOrNull()?.trim().orEmpty()
                     if (latest.isNotEmpty()) {
+                        lastSpeechActivityMs = System.currentTimeMillis()
                         lastPartialText = latest
-                        resetSilenceTimer(currentPauseMs)
+                        onPartialText(latest)
                     }
                 }
             }
 
             override fun onResults(results: Bundle?) {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
-                    cancelSilenceTimer()
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val confidences = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     val topText = matches?.firstOrNull()?.trim().orEmpty()
-                    val topConfidence = confidences?.firstOrNull() ?: 1.0f
+                    val phraseText = topText.ifEmpty { lastPartialText.trim() }
+                    lastPartialText = ""
 
-                    // If auto language detection was disabled and en-IN looked very uncertain, retry once with hi-IN
-                    if (!attempt.enableAutoLangDetect &&
-                        primaryLocale == "en-IN" &&
-                        !retriedHindiFallback &&
-                        (topText.isEmpty() || (topConfidence in 0.01f..0.42f))
-                    ) {
-                        retriedHindiFallback = true
-                        detectedLocale = "hi-IN"
-                        runAttempt(primaryLocale = "hi-IN", index = attemptIndex, token = token)
-                        return@runCatching
+                    if (phraseText.isNotEmpty()) {
+                        lastSpeechActivityMs = System.currentTimeMillis()
+                        commitPhrase(phraseText)
+                        onPartialText("")
                     }
 
-                    val finalText = topText.ifEmpty { lastPartialText.trim() }
-                    cleanupRecognizer(notifyStopped = true)
-
-                    if (finalText.isEmpty()) {
-                        onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
+                    if (continuousMode) {
+                        // Keep recording continuously! Seamlessly start the next listening segment
+                        restartContinuousSegment(token = token, delayMs = 120L)
                     } else {
-                        emitFormattedResult(finalText)
+                        cleanupRecognizer(notifyStopped = true)
+                        onPartialText("")
+                        if (sessionChunks.isEmpty()) {
+                            onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
+                        } else {
+                            finishSessionIfHasContent(token)
+                        }
                     }
                 }.onFailure {
-                    cleanupRecognizer(notifyStopped = true)
-                    onFriendlyError("Couldn't process that recording. Please tap again.")
+                    if (continuousMode && token == sessionToken) {
+                        restartContinuousSegment(token = token, delayMs = 200L)
+                    } else {
+                        cleanupRecognizer(notifyStopped = true)
+                        onPartialText("")
+                    }
                 }
             }
 
             override fun onError(error: Int) {
                 runCatching {
-                    if (token != sessionToken) return@runCatching
-                    cancelSilenceTimer()
+                    if (token != sessionToken || activeSegment != segmentToken) return@runCatching
 
-                    // Automatically recover from server disconnect (11), unsupported language (12/13),
-                    // client (5), or server (4) by advancing cleanly to the next tier
+                    // 1. Deliver any captured partial words first so speech is never lost
+                    val capturedPartial = lastPartialText.trim()
+                    if (capturedPartial.isNotEmpty() &&
+                        (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                            error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_CLIENT)
+                    ) {
+                        lastPartialText = ""
+                        lastSpeechActivityMs = System.currentTimeMillis()
+                        commitPhrase(capturedPartial)
+                        onPartialText("")
+                        if (continuousMode) {
+                            restartContinuousSegment(token = token, delayMs = 150L)
+                            return@runCatching
+                        }
+                    }
+
+                    // 2. In continuous mode, handle natural pauses / silence gracefully
+                    if (continuousMode &&
+                        (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                    ) {
+                        val silentForMs = System.currentTimeMillis() - lastSpeechActivityMs
+                        if (silentForMs < currentPauseMs) {
+                            // Still within the user's allowed pause — keep listening!
+                            restartContinuousSegment(token = token, delayMs = 150L)
+                            return@runCatching
+                        } else {
+                            // User stopped talking for longer than their Auto-Stop silence setting -> finish cleanly
+                            cleanupRecognizer(notifyStopped = true)
+                            onPartialText("")
+                            if (sessionChunks.isNotEmpty()) {
+                                finishSessionIfHasContent(token)
+                            } else {
+                                onFriendlyError("No speech heard. Tap the bubble when you're ready.")
+                            }
+                            return@runCatching
+                        }
+                    }
+
+                    // 3. If recognizer was momentarily busy during a continuous restart, wait briefly and retry
+                    if (continuousMode && error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        restartContinuousSegment(token = token, delayMs = 320L)
+                        return@runCatching
+                    }
+
+                    // 4. Automatically recover from server disconnect (11), unsupported language (12/13),
+                    //    client (5), or server (4) by advancing cleanly to the next tier
                     val isRecoverableBackendError =
                         error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
                             error != SpeechRecognizer.ERROR_AUDIO &&
@@ -499,17 +615,14 @@ class IndianSpeechEngine(
                         return@runCatching
                     }
 
-                    // Deliver any partial text already captured before timeout
-                    val partialFallback = lastPartialText.trim()
-                    if (partialFallback.isNotEmpty() &&
-                        (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
-                    ) {
-                        cleanupRecognizer(notifyStopped = true)
-                        emitFormattedResult(partialFallback)
+                    cleanupRecognizer(notifyStopped = true)
+                    onPartialText("")
+
+                    // If we already dictated valid sentences before a late error, save the session cleanly
+                    if (sessionChunks.isNotEmpty()) {
+                        finishSessionIfHasContent(token)
                         return@runCatching
                     }
-
-                    cleanupRecognizer(notifyStopped = true)
 
                     val friendlyMessage = when (error) {
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
@@ -530,6 +643,7 @@ class IndianSpeechEngine(
                     onFriendlyError(friendlyMessage)
                 }.onFailure {
                     cleanupRecognizer(notifyStopped = true)
+                    onPartialText("")
                 }
             }
 
@@ -537,21 +651,71 @@ class IndianSpeechEngine(
         }
     }
 
-    private fun emitFormattedResult(rawText: String) {
-        val durationMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
+    private fun commitPhrase(rawText: String) {
         val inferredLocale = inferLocaleFromScript(rawText, detectedLocale)
+        sessionPrimaryLocale = inferredLocale
         val languageName = LOCALE_NAMES[inferredLocale]
             ?: Locale.forLanguageTag(inferredLocale).displayLanguage.ifBlank { "English (India)" }
 
-        val polished = applyGentlePunctuation(rawText, inferredLocale)
-        onResult(
+        val polished = SmartPunctuator.formatPhrase(
+            raw = rawText,
+            localeCode = inferredLocale,
+            enabled = smartPunctuationEnabled
+        )
+        if (polished.isEmpty()) return
+
+        sessionChunks.add(polished)
+
+        val elapsedMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
+        onPhraseFinalized(
             SpeechResult(
                 text = polished,
                 languageCode = inferredLocale,
                 languageName = languageName,
-                speakingDurationMs = durationMs
+                speakingDurationMs = elapsedMs
             )
         )
+    }
+
+    private fun finishSessionIfHasContent(token: Int) {
+        if (sessionChunks.isEmpty()) return
+        val combined = buildString {
+            for (chunk in sessionChunks) {
+                if (isEmpty()) {
+                    append(chunk)
+                } else if (chunk.startsWith("\n") || endsWith("\n") || chunk.first() in setOf('.', ',', '?', '!', ':', ';', '।')) {
+                    append(chunk)
+                } else {
+                    append(' ')
+                    append(chunk)
+                }
+            }
+        }.trim()
+        sessionChunks.clear()
+
+        if (combined.isEmpty()) return
+        val totalDurationMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
+        val languageName = LOCALE_NAMES[sessionPrimaryLocale]
+            ?: Locale.forLanguageTag(sessionPrimaryLocale).displayLanguage.ifBlank { "English (India)" }
+
+        onSessionCompleted(
+            SpeechResult(
+                text = combined,
+                languageCode = sessionPrimaryLocale,
+                languageName = languageName,
+                speakingDurationMs = totalDurationMs
+            )
+        )
+    }
+
+    private fun finishSessionOrShowError(token: Int, errorMessage: String) {
+        cleanupRecognizer(notifyStopped = true)
+        onPartialText("")
+        if (sessionChunks.isNotEmpty()) {
+            finishSessionIfHasContent(token)
+        } else {
+            onFriendlyError(errorMessage)
+        }
     }
 
     private fun inferLocaleFromScript(text: String, reportedLocale: String): String {
@@ -569,51 +733,6 @@ class IndianSpeechEngine(
             }
         }
         return if (reportedLocale in LOCALE_NAMES) reportedLocale else "en-IN"
-    }
-
-    private fun applyGentlePunctuation(input: String, localeCode: String): String {
-        val trimmed = input.trim()
-        if (trimmed.isEmpty()) return trimmed
-
-        val alreadyPunctuated = trimmed.last() in setOf('.', '?', '!', '।', ',', ';', ':')
-        val capitalized = if (localeCode == "en-IN" && trimmed.first().isLowerCase()) {
-            trimmed.replaceFirstChar { it.titlecase(Locale.forLanguageTag("en-IN")) }
-        } else {
-            trimmed
-        }
-
-        if (alreadyPunctuated) return capitalized
-
-        val wordCount = capitalized.split(Regex("\\s+")).size
-        if (wordCount < 4) return capitalized
-
-        val lower = capitalized.lowercase(Locale.ROOT)
-        val isQuestion = lower.startsWith("what ") ||
-            lower.startsWith("why ") ||
-            lower.startsWith("when ") ||
-            lower.startsWith("where ") ||
-            lower.startsWith("how ") ||
-            lower.startsWith("who ") ||
-            lower.startsWith("can ") ||
-            lower.startsWith("could ") ||
-            lower.startsWith("is ") ||
-            lower.startsWith("are ") ||
-            lower.startsWith("क्या ")
-
-        return when {
-            isQuestion -> "$capitalized?"
-            localeCode == "hi-IN" || localeCode == "mr-IN" -> "$capitalized।"
-            else -> "$capitalized."
-        }
-    }
-
-    private fun resetSilenceTimer(delayMs: Long) {
-        mainHandler.removeCallbacks(silenceStopRunnable)
-        mainHandler.postDelayed(silenceStopRunnable, delayMs)
-    }
-
-    private fun cancelSilenceTimer() {
-        mainHandler.removeCallbacks(silenceStopRunnable)
     }
 
     private fun cleanupRecognizer(notifyStopped: Boolean) {
