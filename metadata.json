@@ -1,0 +1,10 @@
+{
+  "name": "VoiceBubble — Native Android App",
+  "description": "Complete native Kotlin & Jetpack Compose Android project for VoiceBubble: a calm, private, floating speech-to-text bubble for Indian English, Hindi, and Indian languages.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
