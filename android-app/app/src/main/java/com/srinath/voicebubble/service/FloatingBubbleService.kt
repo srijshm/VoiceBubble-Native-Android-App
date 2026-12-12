@@ -283,13 +283,26 @@ class FloatingBubbleService : Service() {
     }
 
     private fun onBubbleTapped() {
-        if (listening) {
-            speechEngine.stopListening()
-        } else {
-            speechEngine.startListening(
-                pauseLengthMs = currentSettings.autoStopPauseMs,
-                preferOnDevice = currentSettings.preferOnDevice
-            )
+        runCatching {
+            if (listening) {
+                speechEngine.stopListening()
+            } else {
+                speechEngine.startListening(
+                    pauseLengthMs = currentSettings.autoStopPauseMs,
+                    preferOnDevice = currentSettings.preferOnDevice
+                )
+            }
+        }.onFailure {
+            listening = false
+            _isListeningFlow.value = false
+            bubbleView?.setListening(false)
+            mainHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Voice recognition couldn't start. Please try again.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 

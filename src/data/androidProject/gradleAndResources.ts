@@ -90,8 +90,8 @@ android {
         applicationId = "com.srinath.voicebubble"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -203,6 +203,7 @@ dependencies {
 
     <!-- Optional: let Android's built-in SpeechRecognizer use online packs when offline pack isn't installed -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Required on Android 11+ so SpeechRecognizer.isRecognitionAvailable works -->
     <queries>

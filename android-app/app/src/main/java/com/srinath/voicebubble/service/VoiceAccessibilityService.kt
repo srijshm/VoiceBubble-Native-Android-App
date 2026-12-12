@@ -150,7 +150,12 @@ class VoiceAccessibilityService : AccessibilityService() {
                 copyToClipboardAndToast(context, text, "Copied, tap Paste")
                 return InsertResult.COPIED_FALLBACK
             }
-            return service.insertAtCursorInternal(text)
+            return runCatching {
+                service.insertAtCursorInternal(text)
+            }.getOrElse {
+                copyToClipboardAndToast(context, text, "Copied, tap Paste")
+                InsertResult.COPIED_FALLBACK
+            }
         }
 
         private fun copyToClipboardAndToast(context: Context, text: String, message: String) {

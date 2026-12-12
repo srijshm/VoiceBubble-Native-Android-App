@@ -251,42 +251,53 @@ class IndianSpeechEngine(
     }
 
     private fun startInternal(primaryLocale: String, forceOffline: Boolean) {
-        cleanupRecognizer()
+        try {
+            cleanupRecognizer()
 
-        val useOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context) &&
-            forceOffline
+            val isOfflineNow = !hasInternet()
+            val canUseOnDeviceApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+                    .getOrDefault(false)
 
-        val sr = when {
-            useOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            // Use dedicated on-device recognizer when offline; when online use standard recognizer
+            // (with EXTRA_PREFER_OFFLINE when enabled) for best Indian multi-language support on OEM phones.
+            val useOnDeviceApi = canUseOnDeviceApi && isOfflineNow
+
+            val sr = when {
+                useOnDeviceApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                    runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }
+                        .getOrNull()
+                        ?: runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+                }
+                SpeechRecognizer.isRecognitionAvailable(context) -> {
+                    runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+                }
+                canUseOnDeviceApi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                    runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }.getOrNull()
+                }
+                else -> null
             }
-            SpeechRecognizer.isRecognitionAvailable(context) -> {
-                SpeechRecognizer.createSpeechRecognizer(context)
-            }
-            else -> {
+
+            if (sr == null) {
                 onFriendlyError("Speech recognition isn't available on this phone. Please enable Google Speech Services.")
                 onListeningChanged(false)
                 return
             }
-        }
 
-        recognizer = sr
-        sr.setRecognitionListener(createListener(primaryLocale, useOnDevice))
+            recognizer = sr
+            sr.setRecognitionListener(createListener(primaryLocale, useOnDeviceApi || forceOffline))
 
-        val intent = buildRecognizerIntent(primaryLocale, useOnDevice)
-        sessionStartMs = System.currentTimeMillis()
-        isListening = true
-        onListeningChanged(true)
+            val intent = buildRecognizerIntent(primaryLocale, preferOffline = forceOffline)
+            sessionStartMs = System.currentTimeMillis()
+            isListening = true
+            onListeningChanged(true)
 
-        try {
             sr.startListening(intent)
         } catch (_: SecurityException) {
             cleanupRecognizer()
             onFriendlyError("Microphone permission is needed. Open VoiceBubble to turn it on.")
-        } catch (_: Exception) {
-            if (useOnDevice && hasInternet()) {
-                // Retry with standard recognizer if on-device pack isn't downloaded yet
+        } catch (_: Throwable) {
+            if (forceOffline && hasInternet()) {
                 startInternal(primaryLocale, forceOffline = false)
             } else {
                 cleanupRecognizer()
@@ -561,11 +572,13 @@ class IndianSpeechEngine(
     }
 
     private fun hasInternet(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching true
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
     }
 }
 `,
@@ -727,7 +740,12 @@ class VoiceAccessibilityService : AccessibilityService() {
                 copyToClipboardAndToast(context, text, "Copied, tap Paste")
                 return InsertResult.COPIED_FALLBACK
             }
-            return service.insertAtCursorInternal(text)
+            return runCatching {
+                service.insertAtCursorInternal(text)
+            }.getOrElse {
+                copyToClipboardAndToast(context, text, "Copied, tap Paste")
+                InsertResult.COPIED_FALLBACK
+            }
         }
 
         private fun copyToClipboardAndToast(context: Context, text: String, message: String) {
@@ -1171,13 +1189,26 @@ class FloatingBubbleService : Service() {
     }
 
     private fun onBubbleTapped() {
-        if (listening) {
-            speechEngine.stopListening()
-        } else {
-            speechEngine.startListening(
-                pauseLengthMs = currentSettings.autoStopPauseMs,
-                preferOnDevice = currentSettings.preferOnDevice
-            )
+        runCatching {
+            if (listening) {
+                speechEngine.stopListening()
+            } else {
+                speechEngine.startListening(
+                    pauseLengthMs = currentSettings.autoStopPauseMs,
+                    preferOnDevice = currentSettings.preferOnDevice
+                )
+            }
+        }.onFailure {
+            listening = false
+            _isListeningFlow.value = false
+            bubbleView?.setListening(false)
+            mainHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Voice recognition couldn't start. Please try again.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 
