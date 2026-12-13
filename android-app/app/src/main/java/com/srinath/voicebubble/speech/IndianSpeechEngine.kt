@@ -50,7 +50,7 @@ private data class EngineAttempt(
 class IndianSpeechEngine(
     private val context: Context,
     private val onListeningChanged: (Boolean) -> Unit,
-    private val onPartialText: (String) -> Unit,
+    private val onLivePartial: (stable: String, unstable: String) -> Unit,
     private val onPhraseFinalized: (SpeechResult) -> Unit,
     private val onSessionCompleted: (SpeechResult) -> Unit,
     private val onFriendlyError: (String) -> Unit
@@ -92,6 +92,8 @@ class IndianSpeechEngine(
     private var lastSpeechActivityMs = 0L
     private var detectedLocale = "en-IN"
     private var lastPartialText = ""
+    private var lastUnstableText = ""
+    private var nextStartsNewSentence = true
 
     private var currentPauseMs = 4000L
     private var continuousMode = true
@@ -126,6 +128,8 @@ class IndianSpeechEngine(
             detectedLocale = "en-IN"
             sessionPrimaryLocale = "en-IN"
             lastPartialText = ""
+            lastUnstableText = ""
+            nextStartsNewSentence = true
             sessionChunks.clear()
             sessionStartMs = System.currentTimeMillis()
             lastSpeechActivityMs = sessionStartMs
@@ -141,7 +145,7 @@ class IndianSpeechEngine(
 
             isListening = true
             onListeningChanged(true)
-            onPartialText("")
+            onLivePartial("", "")
             runAttempt(primaryLocale = "en-IN", index = 0, token = sessionToken)
         }
     }
@@ -153,16 +157,17 @@ class IndianSpeechEngine(
             // Invalidate further automatic restarts
             sessionToken++
 
-            val remainingPartial = lastPartialText.trim()
+            val remainingPartial = combineStableAndUnstable(lastPartialText, lastUnstableText)
             lastPartialText = ""
+            lastUnstableText = ""
 
             runCatching { recognizer?.stopListening() }
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
 
             // Commit any partial words spoken right before tapping stop so nothing is lost
             if (remainingPartial.isNotEmpty()) {
-                commitPhrase(remainingPartial)
+                commitPhrase(remainingPartial, isSessionEnd = true)
             }
 
             finishSessionIfHasContent(stoppingToken)
@@ -174,7 +179,7 @@ class IndianSpeechEngine(
             sessionToken++
             segmentToken++
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
         }
     }
 
@@ -343,19 +348,19 @@ class IndianSpeechEngine(
             sr.startListening(intent)
         } catch (_: SecurityException) {
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
             onFriendlyError("Microphone permission is needed. Open VoiceBubble to turn it on.")
         } catch (_: Throwable) {
             advanceToNextAttempt(primaryLocale, token)
         }
     }
 
-    private fun restartContinuousSegment(token: Int, delayMs: Long = 120L) {
+    private fun restartContinuousSegment(token: Int, delayMs: Long = 40L) {
         if (token != sessionToken || !isListening) return
         cleanupRecognizer(notifyStopped = false)
         mainHandler.postDelayed({
             if (token == sessionToken && isListening) {
-                // Use the proven working attempt immediately on restart
+                // Use the proven working attempt immediately on restart for minimal word gap
                 val startIndex = lastWorkingAttempt?.let { saved ->
                     attemptQueue.indexOf(saved).takeIf { it >= 0 }
                 } ?: attemptIndex.coerceIn(0, (attemptQueue.size - 1).coerceAtLeast(0))
@@ -404,9 +409,9 @@ class IndianSpeechEngine(
     }
 
     private fun buildRecognizerIntent(primaryLocale: String, attempt: EngineAttempt): Intent {
-        // Give each segment a generous silence window so Android doesn't cut off natural breaths
+        // Longer silence & minimum stream windows keep continuous fast speech uninterrupted
         val segmentSilenceMs = if (continuousMode) {
-            currentPauseMs.coerceAtLeast(3500L)
+            currentPauseMs.coerceAtLeast(5000L)
         } else {
             currentPauseMs
         }
@@ -432,7 +437,7 @@ class IndianSpeechEngine(
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                if (continuousMode) 8000L else 1500L
+                if (continuousMode) 15000L else 1500L
             )
 
             if (attempt.preferOfflineExtra) {
@@ -504,12 +509,25 @@ class IndianSpeechEngine(
             override fun onPartialResults(partialResults: Bundle?) {
                 runCatching {
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
-                    val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val latest = partials?.firstOrNull()?.trim().orEmpty()
-                    if (latest.isNotEmpty()) {
+                    val stable = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    // Google Speech also streams live word-by-word UNSTABLE_TEXT ~1s faster than RESULTS_RECOGNITION
+                    val unstable = runCatching {
+                        partialResults
+                            ?.getStringArrayList("android.speech.extra.UNSTABLE_TEXT")
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                    }.getOrDefault("")
+
+                    if (stable.isNotEmpty() || unstable.isNotEmpty()) {
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        lastPartialText = latest
-                        onPartialText(latest)
+                        if (stable.isNotEmpty()) lastPartialText = stable
+                        lastUnstableText = unstable
+                        onLivePartial(stable, unstable)
                     }
                 }
             }
@@ -519,21 +537,22 @@ class IndianSpeechEngine(
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val topText = matches?.firstOrNull()?.trim().orEmpty()
-                    val phraseText = topText.ifEmpty { lastPartialText.trim() }
+                    val phraseText = topText.ifEmpty { combineStableAndUnstable(lastPartialText, lastUnstableText) }
                     lastPartialText = ""
+                    lastUnstableText = ""
 
                     if (phraseText.isNotEmpty()) {
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        commitPhrase(phraseText)
-                        onPartialText("")
+                        commitPhrase(phraseText, isSessionEnd = !continuousMode)
+                        onLivePartial("", "")
                     }
 
                     if (continuousMode) {
-                        // Keep recording continuously! Seamlessly start the next listening segment
-                        restartContinuousSegment(token = token, delayMs = 120L)
+                        // Fast 40ms handover keeps continuous fast speech flowing with almost zero gap
+                        restartContinuousSegment(token = token, delayMs = 40L)
                     } else {
                         cleanupRecognizer(notifyStopped = true)
-                        onPartialText("")
+                        onLivePartial("", "")
                         if (sessionChunks.isEmpty()) {
                             onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
                         } else {
@@ -542,10 +561,10 @@ class IndianSpeechEngine(
                     }
                 }.onFailure {
                     if (continuousMode && token == sessionToken) {
-                        restartContinuousSegment(token = token, delayMs = 200L)
+                        restartContinuousSegment(token = token, delayMs = 120L)
                     } else {
                         cleanupRecognizer(notifyStopped = true)
-                        onPartialText("")
+                        onLivePartial("", "")
                     }
                 }
             }
@@ -555,18 +574,19 @@ class IndianSpeechEngine(
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
 
                     // 1. Deliver any captured partial words first so speech is never lost
-                    val capturedPartial = lastPartialText.trim()
+                    val capturedPartial = combineStableAndUnstable(lastPartialText, lastUnstableText)
                     if (capturedPartial.isNotEmpty() &&
                         (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                             error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_CLIENT)
                     ) {
                         lastPartialText = ""
+                        lastUnstableText = ""
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        commitPhrase(capturedPartial)
-                        onPartialText("")
+                        commitPhrase(capturedPartial, isSessionEnd = !continuousMode)
+                        onLivePartial("", "")
                         if (continuousMode) {
-                            restartContinuousSegment(token = token, delayMs = 150L)
+                            restartContinuousSegment(token = token, delayMs = 60L)
                             return@runCatching
                         }
                     }
@@ -577,13 +597,13 @@ class IndianSpeechEngine(
                     ) {
                         val silentForMs = System.currentTimeMillis() - lastSpeechActivityMs
                         if (silentForMs < currentPauseMs) {
-                            // Still within the user's allowed pause — keep listening!
-                            restartContinuousSegment(token = token, delayMs = 150L)
+                            // Still within the user's allowed pause — keep listening seamlessly!
+                            restartContinuousSegment(token = token, delayMs = 80L)
                             return@runCatching
                         } else {
                             // User stopped talking for longer than their Auto-Stop silence setting -> finish cleanly
                             cleanupRecognizer(notifyStopped = true)
-                            onPartialText("")
+                            onLivePartial("", "")
                             if (sessionChunks.isNotEmpty()) {
                                 finishSessionIfHasContent(token)
                             } else {
@@ -593,9 +613,9 @@ class IndianSpeechEngine(
                         }
                     }
 
-                    // 3. If recognizer was momentarily busy during a continuous restart, wait briefly and retry
+                    // 3. If recognizer was momentarily busy during a fast continuous restart, wait briefly and retry
                     if (continuousMode && error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                        restartContinuousSegment(token = token, delayMs = 320L)
+                        restartContinuousSegment(token = token, delayMs = 180L)
                         return@runCatching
                     }
 
@@ -616,7 +636,7 @@ class IndianSpeechEngine(
                     }
 
                     cleanupRecognizer(notifyStopped = true)
-                    onPartialText("")
+                    onLivePartial("", "")
 
                     // If we already dictated valid sentences before a late error, save the session cleanly
                     if (sessionChunks.isNotEmpty()) {
@@ -643,7 +663,7 @@ class IndianSpeechEngine(
                     onFriendlyError(friendlyMessage)
                 }.onFailure {
                     cleanupRecognizer(notifyStopped = true)
-                    onPartialText("")
+                    onLivePartial("", "")
                 }
             }
 
@@ -651,7 +671,18 @@ class IndianSpeechEngine(
         }
     }
 
-    private fun commitPhrase(rawText: String) {
+    private fun combineStableAndUnstable(stable: String, unstable: String): String {
+        val s = stable.trim()
+        val u = unstable.trim()
+        return when {
+            s.isEmpty() -> u
+            u.isEmpty() -> s
+            s.endsWith(u, ignoreCase = true) -> s
+            else -> "$s $u"
+        }
+    }
+
+    private fun commitPhrase(rawText: String, isSessionEnd: Boolean) {
         val inferredLocale = inferLocaleFromScript(rawText, detectedLocale)
         sessionPrimaryLocale = inferredLocale
         val languageName = LOCALE_NAMES[inferredLocale]
@@ -660,10 +691,14 @@ class IndianSpeechEngine(
         val polished = SmartPunctuator.formatPhrase(
             raw = rawText,
             localeCode = inferredLocale,
-            enabled = smartPunctuationEnabled
+            enabled = smartPunctuationEnabled,
+            startsNewSentence = nextStartsNewSentence,
+            isSessionEnd = isSessionEnd
         )
         if (polished.isEmpty()) return
 
+        // Only capitalize the next phrase if this phrase actually ended a sentence
+        nextStartsNewSentence = SmartPunctuator.endsSentence(polished)
         sessionChunks.add(polished)
 
         val elapsedMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
@@ -710,7 +745,7 @@ class IndianSpeechEngine(
 
     private fun finishSessionOrShowError(token: Int, errorMessage: String) {
         cleanupRecognizer(notifyStopped = true)
-        onPartialText("")
+        onLivePartial("", "")
         if (sessionChunks.isNotEmpty()) {
             finishSessionIfHasContent(token)
         } else {

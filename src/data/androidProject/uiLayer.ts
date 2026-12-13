@@ -308,7 +308,7 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.4",
+                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.5",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SlateMuted
                 )
@@ -1286,7 +1286,7 @@ fun SettingsScreen(
 
                 ToggleRow(
                     title = "Smart punctuation & grammar",
-                    subtitle = "Adds full stops, commas, question marks, capitalization & spoken commands (say 'comma', 'full stop', 'new line').",
+                    subtitle = "Cleans speech, fixes capitalization & contractions, and supports spoken commands ('comma', 'full stop', 'question mark', 'new line') without forcing mid-sentence full stops.",
                     checked = settings.smartPunctuation,
                     onCheckedChange = onSmartPunctuationChange
                 )

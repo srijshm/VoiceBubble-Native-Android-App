@@ -206,17 +206,32 @@ object SmartPunctuator {
         "क्या ", "कब ", "कहाँ ", "कैसे ", "क्यों ", "कौन "
     )
 
-    fun formatPhrase(raw: String, localeCode: String, enabled: Boolean): String {
+    private val DANGLING_END_WORDS = setOf(
+        "and", "or", "but", "so", "to", "for", "of", "in", "on", "at", "by", "with",
+        "from", "into", "about", "that", "which", "who", "when", "where", "if",
+        "because", "as", "like", "example", "know", "mean", "then", "also",
+        "the", "a", "an", "my", "your", "our", "their", "this", "these", "those",
+        "is", "are", "was", "were", "have", "has", "had", "will", "would",
+        "can", "could", "should", "just", "very", "really", "actually", "basically"
+    )
+
+    fun formatPhrase(
+        raw: String,
+        localeCode: String,
+        enabled: Boolean,
+        startsNewSentence: Boolean = true,
+        isSessionEnd: Boolean = false
+    ): String {
         val initial = raw.trim()
         if (initial.isEmpty()) return ""
         if (!enabled) return initial
 
         var text = initial
 
-        // 1. Replace Android's stray pause hyphens (" - ") with clean commas/spaces
-        text = STRAY_HYPHEN_REGEX.replace(text, ", ")
+        // 1. Replace Android's stray pause hyphens (" - ") with a clean space (never awkward hyphens)
+        text = STRAY_HYPHEN_REGEX.replace(text, " ")
 
-        // 2. Apply spoken punctuation & line-break commands
+        // 2. Apply explicit spoken punctuation & line-break commands
         for ((pattern, replacement) in SPOKEN_COMMANDS) {
             text = pattern.replace(text, replacement)
         }
@@ -250,22 +265,26 @@ object SmartPunctuator {
 
         if (text.isEmpty()) return ""
 
-        // 6. Add natural commas for English phrases when recognizer didn't already punctuate
+        // 6. Add gentle commas only when appropriate (intro starters only at true sentence starts)
         if (localeCode.startsWith("en")) {
-            text = insertNaturalEnglishCommas(text)
+            text = insertNaturalEnglishCommas(text, startsNewSentence)
         }
 
-        // 7. Capitalize sentence starts (beginning + after . ? ! or newline)
+        // 7. Capitalize ONLY when starting a new sentence (or after explicit . ? ! or newline)
         if (localeCode.startsWith("en")) {
-            text = capitalizeSentences(text)
+            text = capitalizeSentences(text, capitalizeFirst = startsNewSentence)
         }
 
-        // 8. Add terminal full stop / question mark / Hindi purna viram if missing
+        // 8. NEVER force a full stop mid-sentence during a short pause!
+        //    Only add terminal punctuation when the user finishes speaking (isSessionEnd)
+        //    and the final word is not a dangling mid-sentence connector.
         val lastChar = text.last()
         val alreadyEnded = lastChar in setOf('.', '?', '!', '।', ',', ':', ';', '\\n')
-        if (!alreadyEnded) {
+        if (!alreadyEnded && isSessionEnd) {
             val words = text.split(Regex("\\\\s+")).filter { it.isNotBlank() }
-            if (words.size >= 2) {
+            val lastWordClean = words.lastOrNull()?.lowercase(Locale.ROOT)?.trimEnd('.', ',', '?', '!') ?: ""
+            val endsIncomplete = lastWordClean in DANGLING_END_WORDS
+            if (words.size >= 3 && !endsIncomplete) {
                 val lower = text.lowercase(Locale.ROOT)
                 val isQuestion = QUESTION_STARTERS.any { lower.startsWith(it) } ||
                     lower.endsWith(" right") ||
@@ -285,40 +304,46 @@ object SmartPunctuator {
         return text
     }
 
-    private fun insertNaturalEnglishCommas(input: String): String {
+    fun endsSentence(text: String): Boolean {
+        val trimmed = text.trimEnd(' ', '\\t')
+        if (trimmed.isEmpty()) return false
+        return trimmed.last() in setOf('.', '?', '!', '।', '\\n')
+    }
+
+    private fun insertNaturalEnglishCommas(input: String, startsNewSentence: Boolean): String {
         var result = input
 
-        // Introductory words at start of phrase ("Actually I think..." -> "Actually, I think...")
-        val lower = result.lowercase(Locale.ROOT)
-        for (starter in INTRO_STARTERS) {
-            if (lower.startsWith("$starter ") && result.length > starter.length + 3) {
-                val afterStarter = result.substring(starter.length)
-                if (!afterStarter.startsWith(",")) {
-                    result = result.substring(0, starter.length) + "," + afterStarter
+        if (startsNewSentence) {
+            // Introductory words at start of a new sentence ("Actually I think..." -> "Actually, I think...")
+            val lower = result.lowercase(Locale.ROOT)
+            for (starter in INTRO_STARTERS) {
+                if (lower.startsWith("$starter ") && result.length > starter.length + 3) {
+                    val afterStarter = result.substring(starter.length)
+                    if (!afterStarter.startsWith(",")) {
+                        result = result.substring(0, starter.length) + "," + afterStarter
+                    }
+                    break
                 }
-                break
             }
-        }
 
-        // Greeting with a name ("Hi Rajesh how are you" -> "Hi Rajesh, how are you")
-        val greetingRegex = Regex("^(Hi|Hello|Hey|Dear)\\\\s+([A-Z][a-z]{1,18})\\\\s+(?!,)(.+)$", RegexOption.IGNORE_CASE)
-        greetingRegex.matchEntire(result)?.let { m ->
-            val greet = m.groupValues[1]
-            val name = m.groupValues[2].replaceFirstChar { it.titlecase(Locale.US) }
-            val rest = m.groupValues[3]
-            // Avoid matching "Hi there" or "Hello everyone" poorly — still looks great with comma!
-            result = "$greet $name, $rest"
+            // Greeting with a name ("Hi Rajesh how are you" -> "Hi Rajesh, how are you")
+            val greetingRegex = Regex("^(Hi|Hello|Hey|Dear)\\\\s+([A-Z][a-z]{1,18})\\\\s+(?!,)(.+)$", RegexOption.IGNORE_CASE)
+            greetingRegex.matchEntire(result)?.let { m ->
+                val greet = m.groupValues[1]
+                val name = m.groupValues[2].replaceFirstChar { it.titlecase(Locale.US) }
+                val rest = m.groupValues[3]
+                result = "$greet $name, $rest"
+            }
         }
 
         // Mid-sentence transition words in longer phrases
         val wordCount = result.split(Regex("\\\\s+")).size
-        if (wordCount >= 7) {
+        if (wordCount >= 8) {
             for (conj in CLAUSE_COMMA_CONJUNCTIONS) {
                 val regex = Regex("(?<![.,?!:;])\\\\s+($conj)\\\\s+", RegexOption.IGNORE_CASE)
                 result = regex.replace(result) { m -> ", \${m.groupValues[1]} " }
             }
-            // Add comma before "but" or "so" in long unpunctuated run-on sentences (>= 10 words)
-            if (wordCount >= 10 && !result.contains(',')) {
+            if (wordCount >= 12 && !result.contains(',')) {
                 val butSoRegex = Regex("(?<![.,?!:;])\\\\s+(but|so)\\\\s+", RegexOption.IGNORE_CASE)
                 val match = butSoRegex.find(result)
                 if (match != null) {
@@ -330,9 +355,9 @@ object SmartPunctuator {
         return result
     }
 
-    private fun capitalizeSentences(input: String): String {
+    private fun capitalizeSentences(input: String, capitalizeFirst: Boolean): String {
         val sb = StringBuilder(input.length)
-        var capitalizeNext = true
+        var capitalizeNext = capitalizeFirst
         for (ch in input) {
             if (capitalizeNext && ch.isLetter()) {
                 sb.append(ch.titlecaseChar())
@@ -408,7 +433,7 @@ private data class EngineAttempt(
 class IndianSpeechEngine(
     private val context: Context,
     private val onListeningChanged: (Boolean) -> Unit,
-    private val onPartialText: (String) -> Unit,
+    private val onLivePartial: (stable: String, unstable: String) -> Unit,
     private val onPhraseFinalized: (SpeechResult) -> Unit,
     private val onSessionCompleted: (SpeechResult) -> Unit,
     private val onFriendlyError: (String) -> Unit
@@ -450,6 +475,8 @@ class IndianSpeechEngine(
     private var lastSpeechActivityMs = 0L
     private var detectedLocale = "en-IN"
     private var lastPartialText = ""
+    private var lastUnstableText = ""
+    private var nextStartsNewSentence = true
 
     private var currentPauseMs = 4000L
     private var continuousMode = true
@@ -484,6 +511,8 @@ class IndianSpeechEngine(
             detectedLocale = "en-IN"
             sessionPrimaryLocale = "en-IN"
             lastPartialText = ""
+            lastUnstableText = ""
+            nextStartsNewSentence = true
             sessionChunks.clear()
             sessionStartMs = System.currentTimeMillis()
             lastSpeechActivityMs = sessionStartMs
@@ -499,7 +528,7 @@ class IndianSpeechEngine(
 
             isListening = true
             onListeningChanged(true)
-            onPartialText("")
+            onLivePartial("", "")
             runAttempt(primaryLocale = "en-IN", index = 0, token = sessionToken)
         }
     }
@@ -511,16 +540,17 @@ class IndianSpeechEngine(
             // Invalidate further automatic restarts
             sessionToken++
 
-            val remainingPartial = lastPartialText.trim()
+            val remainingPartial = combineStableAndUnstable(lastPartialText, lastUnstableText)
             lastPartialText = ""
+            lastUnstableText = ""
 
             runCatching { recognizer?.stopListening() }
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
 
             // Commit any partial words spoken right before tapping stop so nothing is lost
             if (remainingPartial.isNotEmpty()) {
-                commitPhrase(remainingPartial)
+                commitPhrase(remainingPartial, isSessionEnd = true)
             }
 
             finishSessionIfHasContent(stoppingToken)
@@ -532,7 +562,7 @@ class IndianSpeechEngine(
             sessionToken++
             segmentToken++
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
         }
     }
 
@@ -701,19 +731,19 @@ class IndianSpeechEngine(
             sr.startListening(intent)
         } catch (_: SecurityException) {
             cleanupRecognizer(notifyStopped = true)
-            onPartialText("")
+            onLivePartial("", "")
             onFriendlyError("Microphone permission is needed. Open VoiceBubble to turn it on.")
         } catch (_: Throwable) {
             advanceToNextAttempt(primaryLocale, token)
         }
     }
 
-    private fun restartContinuousSegment(token: Int, delayMs: Long = 120L) {
+    private fun restartContinuousSegment(token: Int, delayMs: Long = 40L) {
         if (token != sessionToken || !isListening) return
         cleanupRecognizer(notifyStopped = false)
         mainHandler.postDelayed({
             if (token == sessionToken && isListening) {
-                // Use the proven working attempt immediately on restart
+                // Use the proven working attempt immediately on restart for minimal word gap
                 val startIndex = lastWorkingAttempt?.let { saved ->
                     attemptQueue.indexOf(saved).takeIf { it >= 0 }
                 } ?: attemptIndex.coerceIn(0, (attemptQueue.size - 1).coerceAtLeast(0))
@@ -762,9 +792,9 @@ class IndianSpeechEngine(
     }
 
     private fun buildRecognizerIntent(primaryLocale: String, attempt: EngineAttempt): Intent {
-        // Give each segment a generous silence window so Android doesn't cut off natural breaths
+        // Longer silence & minimum stream windows keep continuous fast speech uninterrupted
         val segmentSilenceMs = if (continuousMode) {
-            currentPauseMs.coerceAtLeast(3500L)
+            currentPauseMs.coerceAtLeast(5000L)
         } else {
             currentPauseMs
         }
@@ -790,7 +820,7 @@ class IndianSpeechEngine(
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                if (continuousMode) 8000L else 1500L
+                if (continuousMode) 15000L else 1500L
             )
 
             if (attempt.preferOfflineExtra) {
@@ -862,12 +892,25 @@ class IndianSpeechEngine(
             override fun onPartialResults(partialResults: Bundle?) {
                 runCatching {
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
-                    val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val latest = partials?.firstOrNull()?.trim().orEmpty()
-                    if (latest.isNotEmpty()) {
+                    val stable = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    // Google Speech also streams live word-by-word UNSTABLE_TEXT ~1s faster than RESULTS_RECOGNITION
+                    val unstable = runCatching {
+                        partialResults
+                            ?.getStringArrayList("android.speech.extra.UNSTABLE_TEXT")
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                    }.getOrDefault("")
+
+                    if (stable.isNotEmpty() || unstable.isNotEmpty()) {
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        lastPartialText = latest
-                        onPartialText(latest)
+                        if (stable.isNotEmpty()) lastPartialText = stable
+                        lastUnstableText = unstable
+                        onLivePartial(stable, unstable)
                     }
                 }
             }
@@ -877,21 +920,22 @@ class IndianSpeechEngine(
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val topText = matches?.firstOrNull()?.trim().orEmpty()
-                    val phraseText = topText.ifEmpty { lastPartialText.trim() }
+                    val phraseText = topText.ifEmpty { combineStableAndUnstable(lastPartialText, lastUnstableText) }
                     lastPartialText = ""
+                    lastUnstableText = ""
 
                     if (phraseText.isNotEmpty()) {
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        commitPhrase(phraseText)
-                        onPartialText("")
+                        commitPhrase(phraseText, isSessionEnd = !continuousMode)
+                        onLivePartial("", "")
                     }
 
                     if (continuousMode) {
-                        // Keep recording continuously! Seamlessly start the next listening segment
-                        restartContinuousSegment(token = token, delayMs = 120L)
+                        // Fast 40ms handover keeps continuous fast speech flowing with almost zero gap
+                        restartContinuousSegment(token = token, delayMs = 40L)
                     } else {
                         cleanupRecognizer(notifyStopped = true)
-                        onPartialText("")
+                        onLivePartial("", "")
                         if (sessionChunks.isEmpty()) {
                             onFriendlyError("Didn't catch that. Tap the bubble and speak again.")
                         } else {
@@ -900,10 +944,10 @@ class IndianSpeechEngine(
                     }
                 }.onFailure {
                     if (continuousMode && token == sessionToken) {
-                        restartContinuousSegment(token = token, delayMs = 200L)
+                        restartContinuousSegment(token = token, delayMs = 120L)
                     } else {
                         cleanupRecognizer(notifyStopped = true)
-                        onPartialText("")
+                        onLivePartial("", "")
                     }
                 }
             }
@@ -913,18 +957,19 @@ class IndianSpeechEngine(
                     if (token != sessionToken || activeSegment != segmentToken) return@runCatching
 
                     // 1. Deliver any captured partial words first so speech is never lost
-                    val capturedPartial = lastPartialText.trim()
+                    val capturedPartial = combineStableAndUnstable(lastPartialText, lastUnstableText)
                     if (capturedPartial.isNotEmpty() &&
                         (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                             error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_CLIENT)
                     ) {
                         lastPartialText = ""
+                        lastUnstableText = ""
                         lastSpeechActivityMs = System.currentTimeMillis()
-                        commitPhrase(capturedPartial)
-                        onPartialText("")
+                        commitPhrase(capturedPartial, isSessionEnd = !continuousMode)
+                        onLivePartial("", "")
                         if (continuousMode) {
-                            restartContinuousSegment(token = token, delayMs = 150L)
+                            restartContinuousSegment(token = token, delayMs = 60L)
                             return@runCatching
                         }
                     }
@@ -935,13 +980,13 @@ class IndianSpeechEngine(
                     ) {
                         val silentForMs = System.currentTimeMillis() - lastSpeechActivityMs
                         if (silentForMs < currentPauseMs) {
-                            // Still within the user's allowed pause — keep listening!
-                            restartContinuousSegment(token = token, delayMs = 150L)
+                            // Still within the user's allowed pause — keep listening seamlessly!
+                            restartContinuousSegment(token = token, delayMs = 80L)
                             return@runCatching
                         } else {
                             // User stopped talking for longer than their Auto-Stop silence setting -> finish cleanly
                             cleanupRecognizer(notifyStopped = true)
-                            onPartialText("")
+                            onLivePartial("", "")
                             if (sessionChunks.isNotEmpty()) {
                                 finishSessionIfHasContent(token)
                             } else {
@@ -951,9 +996,9 @@ class IndianSpeechEngine(
                         }
                     }
 
-                    // 3. If recognizer was momentarily busy during a continuous restart, wait briefly and retry
+                    // 3. If recognizer was momentarily busy during a fast continuous restart, wait briefly and retry
                     if (continuousMode && error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                        restartContinuousSegment(token = token, delayMs = 320L)
+                        restartContinuousSegment(token = token, delayMs = 180L)
                         return@runCatching
                     }
 
@@ -974,7 +1019,7 @@ class IndianSpeechEngine(
                     }
 
                     cleanupRecognizer(notifyStopped = true)
-                    onPartialText("")
+                    onLivePartial("", "")
 
                     // If we already dictated valid sentences before a late error, save the session cleanly
                     if (sessionChunks.isNotEmpty()) {
@@ -1001,7 +1046,7 @@ class IndianSpeechEngine(
                     onFriendlyError(friendlyMessage)
                 }.onFailure {
                     cleanupRecognizer(notifyStopped = true)
-                    onPartialText("")
+                    onLivePartial("", "")
                 }
             }
 
@@ -1009,7 +1054,18 @@ class IndianSpeechEngine(
         }
     }
 
-    private fun commitPhrase(rawText: String) {
+    private fun combineStableAndUnstable(stable: String, unstable: String): String {
+        val s = stable.trim()
+        val u = unstable.trim()
+        return when {
+            s.isEmpty() -> u
+            u.isEmpty() -> s
+            s.endsWith(u, ignoreCase = true) -> s
+            else -> "$s $u"
+        }
+    }
+
+    private fun commitPhrase(rawText: String, isSessionEnd: Boolean) {
         val inferredLocale = inferLocaleFromScript(rawText, detectedLocale)
         sessionPrimaryLocale = inferredLocale
         val languageName = LOCALE_NAMES[inferredLocale]
@@ -1018,10 +1074,14 @@ class IndianSpeechEngine(
         val polished = SmartPunctuator.formatPhrase(
             raw = rawText,
             localeCode = inferredLocale,
-            enabled = smartPunctuationEnabled
+            enabled = smartPunctuationEnabled,
+            startsNewSentence = nextStartsNewSentence,
+            isSessionEnd = isSessionEnd
         )
         if (polished.isEmpty()) return
 
+        // Only capitalize the next phrase if this phrase actually ended a sentence
+        nextStartsNewSentence = SmartPunctuator.endsSentence(polished)
         sessionChunks.add(polished)
 
         val elapsedMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
@@ -1068,7 +1128,7 @@ class IndianSpeechEngine(
 
     private fun finishSessionOrShowError(token: Int, errorMessage: String) {
         cleanupRecognizer(notifyStopped = true)
-        onPartialText("")
+        onLivePartial("", "")
         if (sessionChunks.isNotEmpty()) {
             finishSessionIfHasContent(token)
         } else {
@@ -1450,14 +1510,19 @@ class BubbleView(context: Context) : View(context) {
     path: 'app/src/main/java/com/srinath/voicebubble/service/LivePreviewView.kt',
     category: 'Speech & Services',
     language: 'kotlin',
-    summary: 'Non-touch-blocking floating card showing live streaming words while dictating (disappears immediately when idle).',
+    summary: 'Non-touch-blocking floating card showing fast word-by-word live speech (stable ink + live indigo UNSTABLE_TEXT) while dictating.',
     content: `package com.srinath.voicebubble.service
 
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.Spannable
+import android.text.SpannableStringBuilder
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -1466,12 +1531,30 @@ import android.widget.TextView
 
 /**
  * Sleek, touch-transparent floating live-caption bar shown only while listening.
- * Never steals cursor focus or blocks keyboard taps.
+ * Streams stable + live UNSTABLE_TEXT words smoothly word-by-word as you speak,
+ * never steals cursor focus, and disappears the instant listening stops.
  */
 class LivePreviewView(context: Context) : LinearLayout(context) {
 
     private val statusText: TextView
     private val captionText: TextView
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private var targetWords: List<String> = emptyList()
+    private var displayedWordCount = 0
+    private var currentStableWordCount = 0
+
+    private val wordRevealRunnable = object : Runnable {
+        override fun run() {
+            if (displayedWordCount < targetWords.size) {
+                displayedWordCount++
+                renderWords(displayedWordCount)
+                if (displayedWordCount < targetWords.size) {
+                    uiHandler.postDelayed(this, 38L)
+                }
+            }
+        }
+    }
 
     init {
         orientation = VERTICAL
@@ -1482,7 +1565,7 @@ class LivePreviewView(context: Context) : LinearLayout(context) {
         background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(18).toFloat()
-            setColor(Color.argb(245, 255, 255, 255))
+            setColor(Color.argb(246, 255, 255, 255))
             setStroke(dp(1), Color.parseColor("#DCE1F2"))
         }
         elevation = dp(8).toFloat()
@@ -1516,7 +1599,7 @@ class LivePreviewView(context: Context) : LinearLayout(context) {
         captionText = TextView(context).apply {
             text = "Speak naturally..."
             setTextColor(Color.parseColor("#15192C"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.START
@@ -1527,26 +1610,97 @@ class LivePreviewView(context: Context) : LinearLayout(context) {
         addView(captionText)
     }
 
-    fun updateCaption(livePartial: String, lastCommitted: String) {
-        val cleanPartial = livePartial.trim()
+    override fun onDetachedFromWindow() {
+        uiHandler.removeCallbacks(wordRevealRunnable)
+        super.onDetachedFromWindow()
+    }
+
+    fun updateLiveCaption(stable: String, unstable: String, lastCommitted: String) {
+        val cleanStable = stable.trim()
+        val cleanUnstable = unstable.trim()
         val cleanCommitted = lastCommitted.trim()
-        when {
-            cleanPartial.isNotEmpty() -> {
-                statusText.text = "Listening live · tap bubble to finish"
-                captionText.setTextColor(Color.parseColor("#15192C"))
-                captionText.text = cleanPartial
-            }
-            cleanCommitted.isNotEmpty() -> {
-                statusText.text = "Typed · keep speaking or tap bubble to finish"
-                captionText.setTextColor(Color.parseColor("#4F5BE8"))
-                captionText.text = cleanCommitted
-            }
-            else -> {
-                statusText.text = "Listening · tap bubble to finish"
-                captionText.setTextColor(Color.parseColor("#5D647A"))
-                captionText.text = "Speak naturally..."
-            }
+
+        val stableWords = if (cleanStable.isEmpty()) emptyList() else cleanStable.split(Regex("\\\\s+"))
+        val unstableWords = if (cleanUnstable.isEmpty()) {
+            emptyList()
+        } else if (cleanStable.endsWith(cleanUnstable, ignoreCase = true)) {
+            emptyList()
+        } else {
+            cleanUnstable.split(Regex("\\\\s+"))
         }
+
+        val combinedWords = stableWords + unstableWords
+
+        if (combinedWords.isNotEmpty()) {
+            statusText.text = "Listening live · tap bubble to finish"
+            currentStableWordCount = stableWords.size
+
+            // Keep previously shown word count so newly arriving words reveal smoothly one by one
+            val previousShown = displayedWordCount.coerceAtMost(combinedWords.size)
+            targetWords = combinedWords
+
+            uiHandler.removeCallbacks(wordRevealRunnable)
+            if (previousShown < targetWords.size) {
+                displayedWordCount = (previousShown + 1).coerceAtMost(targetWords.size)
+                renderWords(displayedWordCount)
+                if (displayedWordCount < targetWords.size) {
+                    uiHandler.postDelayed(wordRevealRunnable, 38L)
+                }
+            } else {
+                displayedWordCount = targetWords.size
+                renderWords(displayedWordCount)
+            }
+            return
+        }
+
+        uiHandler.removeCallbacks(wordRevealRunnable)
+        targetWords = emptyList()
+        displayedWordCount = 0
+        currentStableWordCount = 0
+
+        if (cleanCommitted.isNotEmpty()) {
+            statusText.text = "Typed · keep speaking or tap bubble to finish"
+            captionText.setTextColor(Color.parseColor("#4F5BE8"))
+            captionText.text = cleanCommitted
+        } else {
+            statusText.text = "Listening · tap bubble to finish"
+            captionText.setTextColor(Color.parseColor("#5D647A"))
+            captionText.text = "Speak naturally..."
+        }
+    }
+
+    private fun renderWords(count: Int) {
+        val shown = targetWords.take(count)
+        val stablePart = shown.take(currentStableWordCount.coerceAtMost(shown.size)).joinToString(" ")
+        val livePart = if (shown.size > currentStableWordCount) {
+            shown.drop(currentStableWordCount).joinToString(" ")
+        } else {
+            ""
+        }
+
+        val builder = SpannableStringBuilder()
+        if (stablePart.isNotEmpty()) {
+            val start = builder.length
+            builder.append(stablePart)
+            builder.setSpan(
+                ForegroundColorSpan(Color.parseColor("#15192C")),
+                start,
+                builder.length,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        if (livePart.isNotEmpty()) {
+            if (builder.isNotEmpty()) builder.append(' ')
+            val start = builder.length
+            builder.append(livePart)
+            builder.setSpan(
+                ForegroundColorSpan(Color.parseColor("#4F5BE8")),
+                start,
+                builder.length,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        captionText.text = builder
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1557,7 +1711,7 @@ class LivePreviewView(context: Context) : LinearLayout(context) {
     path: 'app/src/main/java/com/srinath/voicebubble/service/FloatingBubbleService.kt',
     category: 'Speech & Services',
     language: 'kotlin',
-    summary: 'Foreground service managing the draggable edge-snapping overlay, live floating text preview, live cursor insertion, and combined stats/history logging.',
+    summary: 'Foreground service managing the draggable edge-snapping overlay, word-by-word live preview, live cursor insertion, and combined stats/history logging.',
     content: `package com.srinath.voicebubble.service
 
 import android.animation.ValueAnimator
@@ -1638,12 +1792,12 @@ class FloatingBubbleService : Service() {
                     }
                 }
             },
-            onPartialText = { partial ->
+            onLivePartial = { stable, unstable ->
                 mainHandler.post {
                     runCatching {
                         if (listening && currentSettings.showLivePreview) {
                             showLivePreviewOverlay()
-                            livePreviewView?.updateCaption(partial, lastCommittedPreview)
+                            livePreviewView?.updateLiveCaption(stable, unstable, lastCommittedPreview)
                         }
                     }
                 }
@@ -1654,7 +1808,7 @@ class FloatingBubbleService : Service() {
                         VoiceAccessibilityService.insertTextAtCursor(applicationContext, phrase.text)
                         lastCommittedPreview = phrase.text
                         if (listening && currentSettings.showLivePreview) {
-                            livePreviewView?.updateCaption("", lastCommittedPreview)
+                            livePreviewView?.updateLiveCaption("", "", lastCommittedPreview)
                         }
                     }
                 }
@@ -1763,7 +1917,7 @@ class FloatingBubbleService : Service() {
                 y = dp(48)
             }
             val view = LivePreviewView(this)
-            view.updateCaption("", "")
+            view.updateLiveCaption("", "", "")
             windowManager.addView(view, previewParams)
             livePreviewView = view
         }

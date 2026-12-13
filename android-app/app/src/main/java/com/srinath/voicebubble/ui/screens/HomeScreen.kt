@@ -96,7 +96,7 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.4",
+                    text = "Speak naturally in English, Hindi, or Indian languages · v1.0.5",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SlateMuted
                 )

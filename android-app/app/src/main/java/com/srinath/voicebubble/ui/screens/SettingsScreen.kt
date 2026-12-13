@@ -174,7 +174,7 @@ fun SettingsScreen(
 
                 ToggleRow(
                     title = "Smart punctuation & grammar",
-                    subtitle = "Adds full stops, commas, question marks, capitalization & spoken commands (say 'comma', 'full stop', 'new line').",
+                    subtitle = "Cleans speech, fixes capitalization & contractions, and supports spoken commands ('comma', 'full stop', 'question mark', 'new line') without forcing mid-sentence full stops.",
                     checked = settings.smartPunctuation,
                     onCheckedChange = onSmartPunctuationChange
                 )

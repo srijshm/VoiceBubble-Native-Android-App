@@ -78,12 +78,12 @@ class FloatingBubbleService : Service() {
                     }
                 }
             },
-            onPartialText = { partial ->
+            onLivePartial = { stable, unstable ->
                 mainHandler.post {
                     runCatching {
                         if (listening && currentSettings.showLivePreview) {
                             showLivePreviewOverlay()
-                            livePreviewView?.updateCaption(partial, lastCommittedPreview)
+                            livePreviewView?.updateLiveCaption(stable, unstable, lastCommittedPreview)
                         }
                     }
                 }
@@ -94,7 +94,7 @@ class FloatingBubbleService : Service() {
                         VoiceAccessibilityService.insertTextAtCursor(applicationContext, phrase.text)
                         lastCommittedPreview = phrase.text
                         if (listening && currentSettings.showLivePreview) {
-                            livePreviewView?.updateCaption("", lastCommittedPreview)
+                            livePreviewView?.updateLiveCaption("", "", lastCommittedPreview)
                         }
                     }
                 }
@@ -203,7 +203,7 @@ class FloatingBubbleService : Service() {
                 y = dp(48)
             }
             val view = LivePreviewView(this)
-            view.updateCaption("", "")
+            view.updateLiveCaption("", "", "")
             windowManager.addView(view, previewParams)
             livePreviewView = view
         }
